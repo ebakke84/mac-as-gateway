@@ -70,14 +70,15 @@ def main() -> int:
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(iface))
-    sock.bind(("0.0.0.0", 68))
+    # macOS sin egen DHCP-klient holder 0.0.0.0:68; en mer spesifikk binding er lov
+    # og får svaret, siden serveren svarer en DHCPINFORM direkte til klient-IP-en.
+    sock.bind((client_ip, 68))
     sock.settimeout(1.0)
 
     request = build_inform(xid, client_ip, mac)
     deadline = time.time() + 15
     while time.time() < deadline:
-        for dest in (server_ip, "255.255.255.255"):
-            sock.sendto(request, (dest, 67))
+        sock.sendto(request, (server_ip, 67))
         try:
             while True:
                 data, _ = sock.recvfrom(2048)
