@@ -1,22 +1,30 @@
 #!/bin/bash
-# vpn-gateway.sh — gjør Macen til en midlertidig gateway for en annen enhet på lokalnettet.
+# vpn-gateway.sh — gjør Macen til en midlertidig gateway for andre enheter.
 #
 # Bruk:
 #   sudo ./vpn-gateway.sh start <ressurs-IP/subnett> [LAN-grensesnitt]   # én ressurs via VPN
-#   sudo ./vpn-gateway.sh start full  [LAN-grensesnitt]                  # alt via VPN
-#   sudo ./vpn-gateway.sh start plain [LAN-grensesnitt]                  # ren gateway, uten VPN
+#   sudo ./vpn-gateway.sh start full  [LAN-grensesnitt] [DHCP-valg]      # alt via VPN
+#   sudo ./vpn-gateway.sh start plain [LAN-grensesnitt] [DHCP-valg]      # ren gateway, uten VPN
 #   sudo ./vpn-gateway.sh stop
 #        ./vpn-gateway.sh status
-#        ./vpn-gateway.sh detect <ressurs-IP/subnett | full | plain> [LAN-grensesnitt]
+#        ./vpn-gateway.sh detect <samme argumenter som start>
+#
+# DHCP-valg (bare for full/plain; LAN-grensesnittet må da være kabelporten, f.eks. en5):
+#   --dhcp <Mac-IP>     Macen får denne adressen på kabelporten (/24) og deler ut
+#                       adresser .100–.200 i samme nett (eller .10–.99 hvis Macen er i det området)
+#   --dns <ip[,ip]>     DNS-server(e) til klientene (standard: VPN-ens DNS / ruteren / 1.1.1.1)
+#   --unifi <ip>        Option 43 for UniFi: peker enhetene til UniFi-kontrolleren på <ip>
+#   --opt43 <hex>       Option 43 som rå hex (f.eks. 0104c0a8010a)
+#
+# Eksempel:
+#   sudo ./vpn-gateway.sh start 10.20.30.40
+#   sudo ./vpn-gateway.sh start plain en5 --dhcp 192.168.50.1 --unifi 10.0.0.5
 #
 # Moduser:
 #   ressurs  Bare trafikk til én IP/ett subnett går via Macen og inn i VPN-en.
-#            Den andre enheten får en egen rute til ressursen.
-#   full     Den andre enheten bruker Macen som gateway. Trafikken følger Macens
-#            ruting: det VPN-en ruter, går gjennom VPN-en; resten (ved split-tunnel)
-#            går ut på vanlig internett.
-#   plain    Den andre enheten bruker Macen som gateway, og all trafikk går ut på
-#            vanlig internett. VPN-en brukes ikke.
+#   full     Andre enheter bruker Macen som gateway. Trafikken følger Macens ruting:
+#            det VPN-en ruter, går gjennom VPN-en; resten (split-tunnel) går ut på internett.
+#   plain    Andre enheter bruker Macen som gateway, og alt går ut på vanlig internett.
 #
 # "detect" endrer ingenting og krever ikke sudo. Den skriver ut hva "start"
 # ville brukt, som KEY=VALUE-linjer (brukes av Mac as Gateway-appen).
@@ -25,11 +33,18 @@ set -euo pipefail
 
 ANCHOR="com.apple/250.VpnGateway"   # lastes via nat-/scrub-anchor "com.apple/*" i standard /etc/pf.conf
 STATE="/var/run/vpn-gateway.state"
+BOOTPD_PLIST="/var/run/vpn-gateway-bootpd.plist"
+BOOTPD_LOG="/var/log/vpn-gateway-bootpd.log"
+LEASES="/var/db/dhcpd_leases"
 
 die() { echo "Feil: $*" >&2; exit 1; }
 need_root() { [[ $EUID -eq 0 ]] || die "Kjør scriptet med sudo."; }
 state_get() { { sed -n "s/^$1=//p" "$STATE" 2>/dev/null || true; } | head -n1; }
 is_tunnel() { [[ $1 == utun* || $1 == ppp* || $1 == ipsec* ]]; }
+is_ipv4() {
+  [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  local o; for o in "${BASH_REMATCH[@]:1}"; do (( 10#$o <= 255 )) || return 1; done
+}
 
 route_iface() { route -n get "$1" 2>/dev/null | awk '/interface:/{print $2}' || true; }
 
@@ -49,6 +64,8 @@ prefix_to_mask() {
   echo "$out"
 }
 
+ip_to_hex() { local IFS=.; set -- $1; printf '%02x%02x%02x%02x' $((10#$1)) $((10#$2)) $((10#$3)) $((10#$4)); }
+
 # VPN-tunneler som har en IPv4-adresse (systemets egne utun0-3 har bare IPv6)
 tunnels_with_ipv4() {
   local i
@@ -66,14 +83,32 @@ physical_default() {
       done || true
 }
 
+# Leser argumentene etter "start"/"detect" inn i globale variabler
+parse_args() {
+  TARGET="${1:-}"; [[ $# -gt 0 ]] && shift
+  LAN_IF=""
+  DHCP_IP=""; DHCP_DNS=""; OPT43=""; UNIFI=""
+  if [[ $# -gt 0 && $1 != --* ]]; then LAN_IF="$1"; shift; fi
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dhcp)  DHCP_IP="${2:-}"; shift 2 || die "--dhcp mangler adresse" ;;
+      --dns)   DHCP_DNS="${2:-}"; shift 2 || die "--dns mangler adresse" ;;
+      --unifi) UNIFI="${2:-}"; shift 2 || die "--unifi mangler adresse" ;;
+      --opt43) OPT43="${2:-}"; shift 2 || die "--opt43 mangler verdi" ;;
+      *) die "Ukjent valg: $1" ;;
+    esac
+  done
+}
+
 # Fyller globale variabler:
 #   MODE TARGET PROBE VPN_IF VPN_IFS FULL_TUNNEL UPLINK_IF ROUTER
 #   LAN_IF LAN_IP LAN_MASK MTU MSS VPN_DNS WARN
+#   DHCP_IP DHCP_NET DHCP_START DHCP_END DHCP_DNS OPT43
 detect() {
-  TARGET="${1:-}"
-  LAN_IF="${2:-}"
+  parse_args "$@"
   WARN=""
   VPN_IF=""; VPN_IFS=""; VPN_DNS=""; MTU=""; MSS=""
+  DHCP_NET=""; DHCP_START=""; DHCP_END=""
   [[ -n $TARGET ]] || die "Oppgi ressurs-IP/subnett, 'full' eller 'plain'."
 
   case "$TARGET" in
@@ -85,6 +120,8 @@ detect() {
         || die "Ugyldig IP-adresse eller subnett: $TARGET"
       ;;
   esac
+  [[ -z $DHCP_IP || $MODE != resource ]] \
+    || die "DHCP-server kan bare brukes med «Alt via VPN» eller «Ren gateway»."
 
   # Vanlig internettforbindelse (opplink) og ruter
   local pd
@@ -123,24 +160,74 @@ detect() {
       ;;
   esac
 
-  # LAN-grensesnittet (der den andre enheten står)
-  if [[ -z $LAN_IF ]]; then
-    LAN_IF="${UPLINK_IF:-en0}"
-  fi
-  if [[ $MODE == resource && $LAN_IF == "$VPN_IF" ]]; then
-    die "$PROBE nås via $VPN_IF, som er det samme nettverkskortet som lokalnettet, ikke VPN-en. Er VPN-en tilkoblet?"
-  fi
-  ! is_tunnel "$LAN_IF" || die "$LAN_IF er en tunnel, ikke et lokalnett. Velg riktig nettverkskort."
-  LAN_IP=$(ipconfig getifaddr "$LAN_IF" 2>/dev/null || true)
-  [[ -n $LAN_IP ]] || die "Fant ingen IP-adresse på $LAN_IF. Velg riktig nettverkskort."
-  LAN_MASK=$(ipconfig getoption "$LAN_IF" subnet_mask 2>/dev/null || true)
-
   if [[ -n $VPN_IF ]]; then
     MTU=$(iface_mtu "$VPN_IF")
     MSS=$(( MTU - 40 ))
   fi
   if [[ $MODE == vpn ]]; then
     VPN_DNS=$(scutil --dns 2>/dev/null | awk '/nameserver\[0\]/{print $3; exit}' || true)
+  fi
+
+  if [[ -n $DHCP_IP ]]; then
+    detect_dhcp
+  else
+    # LAN-grensesnittet (der den andre enheten står)
+    [[ -n $LAN_IF ]] || LAN_IF="${UPLINK_IF:-en0}"
+    if [[ $MODE == resource && $LAN_IF == "$VPN_IF" ]]; then
+      die "$PROBE nås via $VPN_IF, som er det samme nettverkskortet som lokalnettet, ikke VPN-en. Er VPN-en tilkoblet?"
+    fi
+    ! is_tunnel "$LAN_IF" || die "$LAN_IF er en tunnel, ikke et lokalnett. Velg riktig nettverkskort."
+    LAN_IP=$(ipconfig getifaddr "$LAN_IF" 2>/dev/null || true)
+    [[ -n $LAN_IP ]] || die "Fant ingen IP-adresse på $LAN_IF. Velg riktig nettverkskort."
+    LAN_MASK=$(ipconfig getoption "$LAN_IF" subnet_mask 2>/dev/null || true)
+  fi
+}
+
+detect_dhcp() {
+  [[ -n $LAN_IF ]] || die "Velg hvilken kabelport DHCP-serveren skal kjøre på."
+  ! is_tunnel "$LAN_IF" || die "$LAN_IF er en tunnel, ikke en kabelport."
+  ifconfig "$LAN_IF" >/dev/null 2>&1 || die "Fant ikke nettverkskortet $LAN_IF. Er adapteren koblet til?"
+  [[ $LAN_IF != "$UPLINK_IF" ]] \
+    || die "$LAN_IF er Macens internettforbindelse. DHCP-serveren må kjøre på en annen port enn den Macen selv bruker for å nå internett."
+  is_ipv4 "$DHCP_IP" || die "Ugyldig adresse for Macen på kabelporten: $DHCP_IP"
+
+  local base="${DHCP_IP%.*}" last="${DHCP_IP##*.}" up_ip
+  (( last >= 1 && last <= 254 )) || die "Macens adresse på kabelporten må slutte på 1–254."
+  DHCP_NET="$base.0"
+  if (( last >= 100 && last <= 200 )); then DHCP_START="$base.10"; DHCP_END="$base.99"
+  else DHCP_START="$base.100"; DHCP_END="$base.200"; fi
+
+  # Kabelnettet må ikke kollidere med nettet Macen allerede er på
+  if [[ -n $UPLINK_IF ]]; then
+    up_ip=$(ipconfig getifaddr "$UPLINK_IF" 2>/dev/null || true)
+    [[ -z $up_ip || ${up_ip%.*} != "$base" ]] \
+      || die "$base.0/24 er det samme nettet som Macen bruker på $UPLINK_IF. Velg et annet, f.eks. 192.168.50.1."
+  fi
+
+  # Ikke start oppå Internettdeling eller en annen DHCP-server
+  if pgrep -x bootpd >/dev/null 2>&1 && [[ ! -f $STATE ]]; then
+    die "En DHCP-server kjører allerede på Macen (f.eks. Internettdeling). Slå den av først."
+  fi
+
+  LAN_IP="$DHCP_IP"
+  LAN_MASK="255.255.255.0"
+
+  if [[ -z $DHCP_DNS ]]; then
+    if [[ $MODE == vpn && -n $VPN_DNS ]]; then DHCP_DNS="$VPN_DNS"
+    elif [[ $MODE == plain && -n $ROUTER ]] && is_ipv4 "$ROUTER"; then DHCP_DNS="$ROUTER"
+    else DHCP_DNS="1.1.1.1"; fi
+  fi
+  local d
+  for d in ${DHCP_DNS//,/ }; do is_ipv4 "$d" || die "Ugyldig DNS-adresse: $d"; done
+
+  if [[ -n $UNIFI ]]; then
+    is_ipv4 "$UNIFI" || die "Ugyldig adresse for UniFi-kontrolleren: $UNIFI"
+    OPT43="0104$(ip_to_hex "$UNIFI")"
+  fi
+  if [[ -n $OPT43 ]]; then
+    OPT43=$(echo "$OPT43" | tr -d ' :.-' | tr 'A-F' 'a-f')
+    [[ $OPT43 =~ ^([0-9a-f]{2})+$ ]] || die "Option 43 må være hex med et helt antall byte, f.eks. 0104c0a8010a."
+    (( ${#OPT43} <= 510 )) || die "Option 43 er for lang (maks 255 byte)."
   fi
 }
 
@@ -149,6 +236,8 @@ print_kv() {
     "$MODE" "$TARGET" "$VPN_IF" "$VPN_IFS" "$FULL_TUNNEL" "$UPLINK_IF" "$ROUTER"
   printf 'LAN_IF=%s\nLAN_IP=%s\nLAN_MASK=%s\nMTU=%s\nMSS=%s\nVPN_DNS=%s\n' \
     "$LAN_IF" "$LAN_IP" "$LAN_MASK" "$MTU" "$MSS" "$VPN_DNS"
+  printf 'DHCP=%s\nDHCP_IP=%s\nDHCP_START=%s\nDHCP_END=%s\nDHCP_DNS=%s\nOPT43=%s\nUNIFI=%s\n' \
+    "$([[ -n $DHCP_IP ]] && echo 1 || echo 0)" "$DHCP_IP" "$DHCP_START" "$DHCP_END" "$DHCP_DNS" "$OPT43" "$UNIFI"
 }
 
 # Lager pf-reglene for valgt modus
@@ -169,14 +258,129 @@ pf_rules() {
   printf '%s%s' "$scrubs" "$nats"
 }
 
+# ---------- DHCP ----------
+
+bootpd_plist() {
+  local dns_xml="" d opt43_xml=""
+  for d in ${DHCP_DNS//,/ }; do dns_xml+="				<string>$d</string>"$'\n'; done
+  if [[ -n $OPT43 ]]; then
+    opt43_xml="			<key>dhcp_option_43</key>
+			<data>$(printf '%s' "$OPT43" | xxd -r -p | base64)</data>"
+  fi
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>bootp_enabled</key>
+	<false/>
+	<key>relay_enabled</key>
+	<false/>
+	<key>dhcp_enabled</key>
+	<array>
+		<string>$LAN_IF</string>
+	</array>
+	<key>detect_other_dhcp_server</key>
+	<array>
+		<string>$LAN_IF</string>
+	</array>
+	<key>Subnets</key>
+	<array>
+		<dict>
+			<key>name</key>
+			<string>vpn-gateway $LAN_IF</string>
+			<key>net_address</key>
+			<string>$DHCP_NET</string>
+			<key>net_mask</key>
+			<string>255.255.255.0</string>
+			<key>net_range</key>
+			<array>
+				<string>$DHCP_START</string>
+				<string>$DHCP_END</string>
+			</array>
+			<key>allocate</key>
+			<true/>
+			<key>lease_min</key>
+			<integer>3600</integer>
+			<key>lease_max</key>
+			<integer>3600</integer>
+			<key>dhcp_router</key>
+			<string>$DHCP_IP</string>
+			<key>dhcp_domain_name_server</key>
+			<array>
+$dns_xml			</array>
+$opt43_xml
+		</dict>
+	</array>
+</dict>
+</plist>
+EOF
+}
+
+# Gir kabelporten fast adresse. Husker gammel innstilling i OLD_IF_*.
+configure_lan_if() {
+  OLD_IF_METHOD=$(ipconfig getsummary "$LAN_IF" 2>/dev/null | awk -F' : ' '/ConfigMethod/{print $2; exit}' || true)
+  OLD_IF_ADDR=$(ipconfig getifaddr "$LAN_IF" 2>/dev/null || true)
+  OLD_IF_MASK=$(ipconfig getoption "$LAN_IF" subnet_mask 2>/dev/null || true)
+
+  ifconfig "$LAN_IF" up 2>/dev/null || true
+  ipconfig set "$LAN_IF" MANUAL "$DHCP_IP" 255.255.255.0 2>/dev/null || true
+  local i
+  for i in 1 2 3 4 5 6; do
+    ifconfig "$LAN_IF" | grep -q "inet $DHCP_IP " && return 0
+    sleep 0.5
+  done
+  # Uten kabel tilkoblet kan ipconfig vente med adressen; sett den direkte
+  ifconfig "$LAN_IF" inet "$DHCP_IP" netmask 255.255.255.0 alias
+  ifconfig "$LAN_IF" | grep -q "inet $DHCP_IP " || die "Klarte ikke å gi $LAN_IF adressen $DHCP_IP."
+}
+
+restore_lan_if() {
+  local ifc=$1 ip=$2 method=$3 addr=$4 mask=$5
+  [[ -n $ifc ]] || return 0
+  ifconfig "$ifc" inet "$ip" -alias 2>/dev/null || true
+  if [[ $method == Manual* && -n $addr && $addr != "$ip" ]]; then
+    ipconfig set "$ifc" MANUAL "$addr" "${mask:-255.255.255.0}" 2>/dev/null || true
+  else
+    ipconfig set "$ifc" DHCP 2>/dev/null || true
+  fi
+}
+
+start_bootpd() {
+  bootpd_plist > "$BOOTPD_PLIST"
+  plutil -lint "$BOOTPD_PLIST" >/dev/null || die "Ugyldig DHCP-konfigurasjon."
+  # NB: ikke -D – det ville slått på DHCP på alle nettverkskort. dhcp_enabled i
+  # plist-en begrenser serveren til kabelporten.
+  nohup /usr/libexec/bootpd -d -f "$BOOTPD_PLIST" >"$BOOTPD_LOG" 2>&1 </dev/null &
+  BOOTPD_PID=$!
+  sleep 1
+  kill -0 "$BOOTPD_PID" 2>/dev/null || { tail -n 5 "$BOOTPD_LOG" >&2 || true; return 1; }
+}
+
+stop_bootpd() {
+  local pid=$1
+  if [[ -n $pid ]] && [[ $(ps -p "$pid" -o comm= 2>/dev/null || true) == *bootpd ]]; then
+    kill "$pid" 2>/dev/null || true
+  fi
+  rm -f "$BOOTPD_PLIST"
+}
+
+# ---------- start / stop / status ----------
+
 start() {
   need_root
   [[ ! -f $STATE ]] || die "Gatewayen er allerede startet. Stopp den først."
   detect "$@"
   [[ -z $WARN ]] || echo "Advarsel: $WARN"
 
-  # Slå på IP-forwarding (husk gammel verdi)
   local old_fwd old_redirect="" token
+  OLD_IF_METHOD=""; OLD_IF_ADDR=""; OLD_IF_MASK=""; BOOTPD_PID=""
+
+  if [[ -n $DHCP_IP ]]; then
+    configure_lan_if
+  fi
+
+  # Slå på IP-forwarding (husk gammel verdi)
   old_fwd=$(sysctl -n net.inet.ip.forwarding)
   sysctl -w net.inet.ip.forwarding=1 >/dev/null
 
@@ -187,10 +391,22 @@ start() {
     sysctl -w net.inet.ip.redirect=0 >/dev/null
   fi
 
-  if ! pf_rules | pfctl -q -a "$ANCHOR" -f -; then
+  rollback() {
     sysctl -w net.inet.ip.forwarding="$old_fwd" >/dev/null
     [[ -z $old_redirect ]] || sysctl -w net.inet.ip.redirect="$old_redirect" >/dev/null
-    die "Klarte ikke å laste pf-reglene."
+    pfctl -q -a "$ANCHOR" -F all 2>/dev/null || true
+    if [[ -n $DHCP_IP ]]; then
+      stop_bootpd "$BOOTPD_PID"
+      restore_lan_if "$LAN_IF" "$DHCP_IP" "$OLD_IF_METHOD" "$OLD_IF_ADDR" "$OLD_IF_MASK"
+    fi
+  }
+
+  if ! pf_rules | pfctl -q -a "$ANCHOR" -f -; then
+    rollback; die "Klarte ikke å laste pf-reglene."
+  fi
+
+  if [[ -n $DHCP_IP ]] && ! start_bootpd; then
+    rollback; die "Klarte ikke å starte DHCP-serveren (se $BOOTPD_LOG)."
   fi
 
   # Slå på pf med referanse-token (slik at vi ikke slår av pf for andre ved stop)
@@ -198,13 +414,27 @@ start() {
 
   { print_kv
     printf 'OLD_FWD=%s\nOLD_REDIRECT=%s\nTOKEN=%s\nSTARTED=%s\n' "$old_fwd" "$old_redirect" "$token" "$(date +%s)"
+    printf 'BOOTPD_PID=%s\nOLD_IF_METHOD=%s\nOLD_IF_ADDR=%s\nOLD_IF_MASK=%s\n' \
+      "$BOOTPD_PID" "$OLD_IF_METHOD" "$OLD_IF_ADDR" "$OLD_IF_MASK"
   } > "$STATE"
   chmod 644 "$STATE"
 
   case "$MODE" in
     resource) print_resource_help ;;
-    vpn|plain) print_gateway_help ;;
+    vpn|plain) if [[ -n $DHCP_IP ]]; then print_dhcp_help; else print_gateway_help; fi ;;
   esac
+}
+
+route_info() {
+  if [[ $MODE == vpn ]]; then
+    if [[ $FULL_TUNNEL -eq 1 ]]; then
+      echo "VPN-en er full-tunnel: all trafikk går gjennom $VPN_IF."
+    else
+      echo "VPN-en er split-tunnel: det VPN-en ruter går gjennom ${VPN_IFS//,/, }, resten går ut på vanlig internett via ${UPLINK_IF:-?}."
+    fi
+  else
+    echo "All trafikk går ut på vanlig internett via $UPLINK_IF."
+  fi
 }
 
 print_resource_help() {
@@ -242,25 +472,19 @@ EOF
 }
 
 print_gateway_help() {
-  local title dns route_info
+  local title dns
   if [[ $MODE == vpn ]]; then
     title="alt via VPN"
     dns="${VPN_DNS:-<VPN-ens DNS, se 'scutil --dns'>}"
-    if [[ $FULL_TUNNEL -eq 1 ]]; then
-      route_info="VPN-en er full-tunnel: all trafikk går gjennom $VPN_IF."
-    else
-      route_info="VPN-en er split-tunnel: det VPN-en ruter går gjennom ${VPN_IFS//,/, }, resten går ut på vanlig internett via ${UPLINK_IF:-?}."
-    fi
   else
     title="ren gateway, uten VPN"
     dns="${ROUTER:-samme som før} (eller f.eks. 1.1.1.1)"
-    route_info="All trafikk går ut på vanlig internett via $UPLINK_IF."
   fi
 
   cat <<EOF
 
 Gateway aktiv ($title).
-  $route_info
+  $(route_info)
   LAN-grensesnitt : $LAN_IF ($LAN_IP)
 
 Sett opp den ANDRE enheten manuelt (statisk IP) med:
@@ -278,6 +502,24 @@ EOF
   echo "Stopp med: sudo $0 stop"
 }
 
+print_dhcp_help() {
+  cat <<EOF
+
+Gateway aktiv med DHCP-server på $LAN_IF ($([[ $MODE == vpn ]] && echo "alt via VPN" || echo "ren gateway")).
+  $(route_info)
+
+DHCP på $LAN_IF:
+  Macens adresse  : $DHCP_IP/24 (gateway for klientene)
+  Adresser        : $DHCP_START – $DHCP_END
+  DNS             : ${DHCP_DNS//,/, }
+  Option 43       : ${OPT43:-(ingen)}${UNIFI:+  (UniFi-kontroller $UNIFI)}
+
+Koble enhetene til $LAN_IF; de får adresse automatisk.
+Tildelte adresser: $LEASES
+Stopp med: sudo $0 stop
+EOF
+}
+
 stop() {
   need_root
   [[ -f $STATE ]] || die "Gatewayen er ikke startet."
@@ -285,6 +527,13 @@ stop() {
   old_fwd=$(state_get OLD_FWD)
   old_redirect=$(state_get OLD_REDIRECT)
   token=$(state_get TOKEN)
+
+  if [[ $(state_get DHCP) == 1 ]]; then
+    stop_bootpd "$(state_get BOOTPD_PID)"
+    restore_lan_if "$(state_get LAN_IF)" "$(state_get DHCP_IP)" \
+      "$(state_get OLD_IF_METHOD)" "$(state_get OLD_IF_ADDR)" "$(state_get OLD_IF_MASK)"
+  fi
+
   pfctl -q -a "$ANCHOR" -F all 2>/dev/null || true
   if [[ -n $token ]]; then
     pfctl -q -X "$token" 2>/dev/null || true
@@ -319,6 +568,6 @@ case "${1:-}" in
   status) status ;;
   detect) shift; detect "$@"; print_kv; printf 'WARN=%s\n' "$WARN" ;;
   *)
-    echo "Bruk: sudo $0 {start <ressurs-IP/subnett|full|plain> [LAN-if] | stop | status | detect <...> [LAN-if]}"
+    echo "Bruk: sudo $0 {start <ressurs-IP/subnett|full|plain> [LAN-if] [--dhcp IP --dns IP --unifi IP --opt43 HEX] | stop | status | detect <...>}"
     exit 1 ;;
 esac

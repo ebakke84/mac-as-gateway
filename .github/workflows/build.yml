@@ -11,7 +11,15 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test gateway + DHCP på en ekte Mac
+        run: ./scripts/ci-test.sh
+
   build:
+    needs: test
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
