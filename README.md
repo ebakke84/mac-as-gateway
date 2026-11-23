@@ -1,9 +1,10 @@
 # Mac as Gateway
 
-Gjør en Mac om til en midlertidig gateway, slik at en annen enhet på lokalnettet (f.eks. en PC) kan nå ressurser via klient-VPN-en som kjører på Macen.
+Gjør en Mac om til en midlertidig gateway for en annen enhet på lokalnettet (f.eks. en PC), enten med trafikken gjennom klient-VPN-en på Macen eller som en ren gateway ut på vanlig internett.
 
 ```
 PC  ──LAN──▶  Mac (en0)  ──NAT──▶  utunX (VPN)  ──▶  ressurs / internett
+                         └─NAT──▶  en0 → ruter  ──▶  internett   (ren gateway / split-tunnel)
 ```
 
 Det finnes to måter å bruke det på:
@@ -11,27 +12,34 @@ Det finnes to måter å bruke det på:
 - **Appen Mac as Gateway**, med vinduer og knapper.
 - **Scriptet `scripts/vpn-gateway.sh`** i Terminal. Appen bruker det samme scriptet.
 
-Begge har to moduser:
+Begge har tre moduser:
 
-- **Én ressurs:** bare trafikk til én IP-adresse eller ett subnett går via VPN-en.
-- **Full tunnel:** all trafikk fra den andre enheten går via VPN-en.
+| Modus | Den andre enheten | Trafikken går |
+|---|---|---|
+| **Én ressurs via VPN** | Får en egen rute til ressursen | Bare trafikk til én IP/ett subnett går via Macen og inn i VPN-en |
+| **Alt via VPN** | Bruker Macen som gateway | Gjennom VPN-en. Ved split-tunnel-VPN går det VPN-en ikke ruter ut på vanlig internett |
+| **Ren gateway** | Bruker Macen som gateway | Ut på vanlig internett via Macen. VPN-en brukes ikke |
 
 ## Installere appen
 
 1. Last ned **[MacAsGateway.dmg](https://github.com/ebakke84/mac-as-gateway/releases/latest/download/MacAsGateway.dmg)** (siste bygg, se også [Releases](https://github.com/ebakke84/mac-as-gateway/releases)).
 2. Åpne DMG-en og dra **Mac as Gateway** til **Programmer**.
-3. **Første oppstart:** appen er ikke signert med et Apple-utviklersertifikat, så macOS blokkerer den først. Slik åpner du den:
-   - Prøv å åpne appen, og trykk **Ferdig** eller **OK** i advarselen.
-   - Gå til **Systeminnstillinger → Personvern og sikkerhet** og trykk **Åpne likevel** ved «Mac as Gateway».
-   - Alternativt i Terminal: `xattr -dr com.apple.quarantine "/Applications/Mac as Gateway.app"`
+3. **Første oppstart:** appen er ikke signert med et Apple-utviklersertifikat, så macOS blokkerer den. Kjør dette i Terminal én gang:
+
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/Mac as Gateway.app"
+   open "/Applications/Mac as Gateway.app"
+   ```
+
+   Gjør det samme etter hver gang du laster ned en ny versjon.
 
 Krever macOS 13 (Ventura) eller nyere. Appen fungerer på både Apple Silicon og Intel.
 
 ## Bruke appen
 
 1. Koble til VPN-en på Macen.
-2. Velg **Én ressurs** og skriv IP-adressen eller subnettet, f.eks. `10.20.30.40` eller `10.20.0.0/16`. Eller velg **Full tunnel**.
-3. Appen sjekker med en gang om ressursen nås via VPN-en, og viser hvilken adresse Macen har på lokalnettet.
+2. Velg modus. For **Én ressurs via VPN** skriver du IP-adressen eller subnettet, f.eks. `10.20.30.40` eller `10.20.0.0/16`.
+3. Appen sjekker med en gang hvor trafikken vil gå (VPN-tunnel, full- eller split-tunnel, internettforbindelse) og viser hvilken adresse Macen har på lokalnettet.
 4. Trykk **Start gateway** og skriv inn administratorpassordet.
 5. Appen viser hva du må gjøre på den andre enheten, med kommandoer for Windows, macOS og Linux som du kan kopiere.
 6. Trykk **Stopp gateway** når du er ferdig.
@@ -49,7 +57,8 @@ chmod +x scripts/vpn-gateway.sh
 
 sudo ./scripts/vpn-gateway.sh start 10.20.30.40          # én ressurs
 sudo ./scripts/vpn-gateway.sh start 10.20.0.0/16 en0     # subnett og valgt LAN-kort
-sudo ./scripts/vpn-gateway.sh start full                 # full tunnel
+sudo ./scripts/vpn-gateway.sh start full                 # alt via VPN
+sudo ./scripts/vpn-gateway.sh start plain                # ren gateway, uten VPN
 
 ./scripts/vpn-gateway.sh status
 ./scripts/vpn-gateway.sh detect 10.20.30.40              # sjekk uten å endre noe
@@ -58,10 +67,11 @@ sudo ./scripts/vpn-gateway.sh stop
 
 ## Hvordan det fungerer
 
-1. **Finner VPN-tunnelen.** `route -n get <ressurs>` viser hvilket grensesnitt ressursen nås via (typisk `utunX`). I full-tunnel-modus spør scriptet etter `1.1.1.1` i stedet for `default`, fordi mange VPN-klienter legger inn rutene `0/1` og `128/0` uten å bytte default-rute.
-2. **Slår på IP-forwarding** (`net.inet.ip.forwarding=1`) og husker den gamle verdien.
+1. **Finner veien ut.** `route -n get <ressurs>` viser hvilken VPN-tunnel ressursen nås via (typisk `utunX`). For de to gateway-modusene finner scriptet alle VPN-tunneler med IPv4-adresse, Macens vanlige internettforbindelse (første default-rute som ikke er en tunnel), og om VPN-en er full-tunnel. Det siste sjekkes med `route -n get 1.1.1.1`, fordi mange VPN-klienter legger inn rutene `0/1` og `128/0` uten å bytte default-rute.
+2. **Slår på IP-forwarding** (`net.inet.ip.forwarding=1`) og husker den gamle verdien. Går trafikken inn og ut på samme nettverkskort, slås ICMP-redirect av (`net.inet.ip.redirect=0`). Ellers ville Macen bedt den andre enheten gå rett til ruteren.
 3. **Legger inn regler i `pf`** i ankeret `com.apple/250.VpnGateway`:
-   - NAT: trafikk fra lokalnettet som skal ut i VPN-en, får Macens VPN-adresse som avsender. VPN-serveren ser bare Macen, så ingenting må endres på VPN-siden.
+   - NAT inn i VPN-tunnelen(e): trafikken får Macens VPN-adresse som avsender. VPN-serveren ser bare Macen, så ingenting må endres på VPN-siden.
+   - NAT ut på vanlig internett (ren gateway, og split-tunnel i «Alt via VPN»), slik at ruteren sender svarene tilbake via Macen.
    - MSS-clamping ut fra tunnelens MTU, slik at nettsider ikke «henger» fordi tunnelen tåler mindre pakker enn lokalnettet.
 4. **Slår på `pf` med et referanse-token**, slik at `pf` ikke slås av for andre tjenester når gatewayen stoppes.
 
@@ -98,26 +108,29 @@ sudo ip route add 10.20.30.40 via 192.168.1.50
 sudo ip route del 10.20.30.40
 ```
 
-Å sette Macen som default gateway i denne modusen frarådes. Vanlig trafikk går da via Macen til ruteren uten NAT, og svarene kommer rett fra ruteren (asymmetrisk ruting). Bruk heller full tunnel hvis du vil sende all trafikk via Macen.
+Vil du sende all trafikk via Macen, bruk «Alt via VPN» eller «Ren gateway» i stedet for å sette Macen som gateway i denne modusen.
 
-### Full tunnel: Macen som gateway
+### Alt via VPN og Ren gateway: Macen som gateway
 
-**Krav:** VPN-en på Macen må selv være full-tunnel, altså sende all internett-trafikk gjennom tunnelen. Appen og scriptet sjekker dette og stopper hvis det ikke stemmer.
-
-Sett den andre enheten til manuelt (statisk) IP-oppsett:
+I begge disse modusene setter du den andre enheten til manuelt (statisk) IP-oppsett med Macen som gateway:
 
 | Innstilling | Verdi |
 |---|---|
 | IP-adresse | En ledig adresse på lokalnettet, f.eks. `192.168.1.60` |
 | Nettmaske | Samme som lokalnettet, f.eks. `255.255.255.0` |
 | Gateway (ruter) | Macens adresse, f.eks. `192.168.1.50` |
-| DNS | VPN-ens DNS-server (vises i appen, eller med `scutil --dns`) |
+| DNS | **Alt via VPN:** VPN-ens DNS-server (vises i appen, eller med `scutil --dns`). **Ren gateway:** ruterens adresse eller f.eks. `1.1.1.1` |
 
 - **Windows:** Innstillinger → Nettverk og Internett → adapteren → Rediger IP-tilordning → Manuell.
-- **Slå av IPv6 på enheten.** Gatewayen håndterer bare IPv4, og med IPv6 på kan trafikk gå rett via ruteren og utenom VPN-en. På Windows: Kontrollpanel → Nettverkstilkoblinger → adapteren → Egenskaper → fjern haken for «Internet Protocol Version 6 (TCP/IPv6)».
 - Når du er ferdig: stopp gatewayen og sett enheten tilbake til automatisk IP (DHCP).
 
-Viktig om full tunnel:
+**Alt via VPN** krever at VPN-en er tilkoblet. Med full-tunnel-VPN går all trafikk gjennom VPN-en. Med split-tunnel går det VPN-en ruter gjennom tunnelen, og resten ut på vanlig internett. Det er altså akkurat som for Macen selv.
+
+**Ren gateway** virker uten VPN, og også med en split-tunnel-VPN tilkoblet (den andre enheten bruker da ikke VPN-en). Er en full-tunnel-VPN koblet til, stopper appen og ber deg koble fra VPN-en først.
+
+Viktig om «Alt via VPN»:
+
+- **Slå av IPv6 på enheten.** Gatewayen håndterer bare IPv4, og med IPv6 på kan trafikk gå rett via ruteren og utenom VPN-en. På Windows: Kontrollpanel → Nettverkstilkoblinger → adapteren → Egenskaper → fjern haken for «Internet Protocol Version 6 (TCP/IPv6)».
 
 - **Ingen kill switch.** Faller VPN-en ut, går trafikken fra enheten ut på vanlig internett via Macen. Appen varsler, men stopper ikke av seg selv. Er lekkasje kritisk, bruk VPN-klienten direkte på enheten.
 - **Lavere hastighet.** All trafikk går via Macen. Kablet nettverk på Macen hjelper.

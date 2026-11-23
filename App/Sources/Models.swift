@@ -2,25 +2,40 @@ import Foundation
 
 enum GatewayMode: String, CaseIterable, Identifiable {
     case resource
-    case full
+    case vpn = "full"
+    case plain
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .resource: return "Én ressurs"
-        case .full: return "Full tunnel"
+        case .resource: return "Én ressurs via VPN"
+        case .vpn: return "Alt via VPN"
+        case .plain: return "Ren gateway"
         }
     }
 
     var explanation: String {
         switch self {
         case .resource:
-            return "Bare trafikk til ressursen (en IP-adresse eller et subnett) går via VPN-en. Den andre enheten får en egen rute, og alt annet går som før."
-        case .full:
-            return "All trafikk fra den andre enheten går via VPN-en. Krever at VPN-en på Macen selv er full-tunnel."
+            return "Bare trafikk til ressursen (en IP-adresse eller et subnett) går via Macen og inn i VPN-en. Den andre enheten får en egen rute, og alt annet går som før."
+        case .vpn:
+            return "Den andre enheten bruker Macen som gateway, og trafikken går gjennom VPN-en. Er VPN-en split-tunnel, går det VPN-en ikke ruter ut på vanlig internett."
+        case .plain:
+            return "Den andre enheten bruker Macen som gateway, men trafikken går ut på vanlig internett. VPN-en brukes ikke."
         }
     }
+
+    /// Argumentet scriptet får (for «Én ressurs» er det IP-adressen/subnettet).
+    var scriptTarget: String? {
+        switch self {
+        case .resource: return nil
+        case .vpn: return "full"
+        case .plain: return "plain"
+        }
+    }
+
+    var usesVPN: Bool { self != .plain }
 }
 
 struct NetInterface: Identifiable, Hashable {
@@ -34,8 +49,13 @@ struct NetInterface: Identifiable, Hashable {
 
 /// Resultatet av `vpn-gateway.sh detect`, eller innholdet i tilstandsfilen når gatewayen kjører.
 struct GatewayInfo: Equatable {
+    var mode: GatewayMode = .resource
     var target = ""
     var vpnIf = ""
+    var vpnIfs: [String] = []
+    var fullTunnel = false
+    var uplinkIf = ""
+    var router = ""
     var lanIf = ""
     var lanIp = ""
     var lanMask = ""
@@ -45,11 +65,23 @@ struct GatewayInfo: Equatable {
     var warning = ""
     var started: Date?
 
-    var isFull: Bool { target == "full" }
+    /// Den andre enheten bruker Macen som gateway (ikke bare en rute til én ressurs).
+    var isAllTraffic: Bool { mode != .resource }
 
     init(_ kv: [String: String]) {
         target = kv["TARGET"] ?? ""
+        switch kv["MODE"] {
+        case "vpn": mode = .vpn
+        case "plain": mode = .plain
+        case "resource": mode = .resource
+        default: mode = target == "full" ? .vpn : .resource   // eldre tilstandsfil
+        }
         vpnIf = kv["VPN_IF"] ?? ""
+        vpnIfs = (kv["VPN_IFS"] ?? "").split(separator: ",").map(String.init)
+        if vpnIfs.isEmpty, !vpnIf.isEmpty { vpnIfs = [vpnIf] }
+        fullTunnel = kv["FULL_TUNNEL"] == "1"
+        uplinkIf = kv["UPLINK_IF"] ?? ""
+        router = kv["ROUTER"] ?? ""
         lanIf = kv["LAN_IF"] ?? ""
         lanIp = kv["LAN_IP"] ?? ""
         lanMask = kv["LAN_MASK"] ?? ""

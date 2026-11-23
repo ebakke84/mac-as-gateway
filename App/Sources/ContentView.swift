@@ -135,9 +135,7 @@ struct ContentView: View {
         } else if let p = c.preview {
             VStack(alignment: .leading, spacing: 6) {
                 Label {
-                    Text(c.mode == .full
-                         ? "Internett-trafikken går via \(p.vpnIf) (VPN)."
-                         : "Ressursen nås via \(p.vpnIf).")
+                    Text(routeSummary(p)).fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 }
@@ -156,16 +154,44 @@ struct ContentView: View {
         }
     }
 
+    /// Én setning om hvor trafikken går.
+    private func routeSummary(_ p: GatewayInfo) -> String {
+        let uplink = c.describeInterface(p.uplinkIf)
+        switch p.mode {
+        case .resource:
+            return "Ressursen nås via \(p.vpnIf) (VPN)."
+        case .vpn:
+            if p.fullTunnel {
+                return "VPN-en er full-tunnel: all trafikk fra den andre enheten går gjennom \(p.vpnIf)."
+            }
+            return "VPN-en er split-tunnel: det VPN-en ruter går gjennom \(p.vpnIfs.joined(separator: ", ")), "
+                + "resten går ut på vanlig internett via \(uplink)."
+        case .plain:
+            return "Trafikken går ut på vanlig internett via \(uplink). VPN-en brukes ikke."
+        }
+    }
+
     // MARK: - Aktiv gateway
 
     private func activeSection(_ a: GatewayInfo) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             GroupBox {
                 VStack(alignment: .leading, spacing: 6) {
-                    InfoRow("Modus", a.isFull ? "Full tunnel" : "Én ressurs")
-                    if !a.isFull { InfoRow("Ressurs", a.target) }
-                    InfoRow("VPN-tunnel", a.mtu.isEmpty ? a.vpnIf : "\(a.vpnIf)  (MTU \(a.mtu))")
-                    InfoRow("Macens adresse", "\(a.lanIp) på \(a.lanIf)")
+                    InfoRow("Modus", a.mode.title)
+                    if a.mode == .resource { InfoRow("Ressurs", a.target) }
+                    if a.mode != .plain {
+                        InfoRow("VPN-tunnel", a.mtu.isEmpty ? a.vpnIfs.joined(separator: ", ")
+                                : "\(a.vpnIfs.joined(separator: ", "))  (MTU \(a.mtu))")
+                    }
+                    if a.mode != .resource {
+                        InfoRow("Internett via", c.describeInterface(a.uplinkIf))
+                    }
+                    InfoRow("Macens adresse", "\(a.lanIp) på \(c.describeInterface(a.lanIf))")
+                    Text(routeSummary(a))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 4)
                     if let started = a.started {
                         InfoRow("Startet", DateFormatter.localizedString(from: started, dateStyle: .none, timeStyle: .short))
                     }
@@ -197,25 +223,32 @@ struct ContentView: View {
 
     @ViewBuilder
     private func clientInstructions(_ a: GatewayInfo) -> some View {
-        if a.isFull {
+        if a.isAllTraffic {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Sett nettverkskortet på den andre enheten til manuelt (statisk) IP-oppsett:")
                     .fixedSize(horizontal: false, vertical: true)
                 InfoRow("IP-adresse", "en ledig adresse på samme nett som \(a.lanIp)")
                 InfoRow("Nettmaske", a.lanMask.isEmpty ? "samme som lokalnettet" : a.lanMask, copyable: !a.lanMask.isEmpty)
                 InfoRow("Gateway", a.lanIp, copyable: true)
-                InfoRow("DNS", a.vpnDns.isEmpty ? "VPN-ens DNS (se scutil --dns)" : a.vpnDns, copyable: !a.vpnDns.isEmpty)
-                Label {
-                    Text("Slå av IPv6 på enheten, ellers kan trafikk gå utenom VPN-en.")
+                if a.mode == .vpn {
+                    InfoRow("DNS", a.vpnDns.isEmpty ? "VPN-ens DNS (se scutil --dns)" : a.vpnDns, copyable: !a.vpnDns.isEmpty)
+                    Label {
+                        Text("Slå av IPv6 på enheten, ellers kan trafikk gå utenom VPN-en.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                    Label {
+                        Text("Hvis VPN-en faller ut, går trafikken fra enheten ut på vanlig internett. Appen varsler hvis det skjer.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "info.circle").foregroundStyle(.secondary)
+                    }
+                } else {
+                    InfoRow("DNS", a.router.isEmpty ? "1.1.1.1" : a.router, copyable: true)
+                    Text("Bruk ruterens adresse som DNS, eller en offentlig DNS som 1.1.1.1.")
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                }
-                Label {
-                    Text("Hvis VPN-en faller ut, går trafikken fra enheten ut på vanlig internett. Appen varsler hvis det skjer.")
-                        .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "info.circle").foregroundStyle(.secondary)
                 }
                 Text("Når du er ferdig: stopp gatewayen og sett enheten tilbake til automatisk IP (DHCP).")
                     .foregroundStyle(.secondary)

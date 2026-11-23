@@ -48,11 +48,20 @@ final class GatewayController: ObservableObject {
 
     var trimmedTarget: String { target.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    var effectiveTarget: String { mode == .full ? "full" : trimmedTarget }
+    var effectiveTarget: String { mode.scriptTarget ?? trimmedTarget }
 
     var canStart: Bool {
         guard !busy, !isActive else { return false }
-        return mode == .full || Instructions.isValidTarget(trimmedTarget)
+        return mode != .resource || Instructions.isValidTarget(trimmedTarget)
+    }
+
+    /// «Wi-Fi (en0)» hvis kortet er kjent, ellers bare «en0».
+    func describeInterface(_ device: String) -> String {
+        guard !device.isEmpty else { return "?" }
+        if let iface = interfaces.first(where: { $0.device == device }) {
+            return "\(iface.name) (\(device))"
+        }
+        return device
     }
 
     private var scriptPath: String {
@@ -70,7 +79,7 @@ final class GatewayController: ObservableObject {
         var args = ["start", effectiveTarget]
         if !lanInterface.isEmpty { args.append(lanInterface) }
         let result = await runScriptAsAdmin(args)
-        record("Start (\(effectiveTarget))", result)
+        record(mode == .resource ? "Start (\(effectiveTarget))" : "Start (\(mode.title))", result)
         refreshActive()
 
         if result.status == 0 {
@@ -206,25 +215,56 @@ final class GatewayController: ObservableObject {
         }
         if !wasActive { updateCaffeinate() }
 
-        let probe = a.isFull ? "1.1.1.1" : Instructions.split(a.target).net
-        let result = await Shell.run("/sbin/route", ["-n", "get", probe])
-        let iface = Shell.routeInterface(result.out)
+        let message = await checkHealth(a)
         guard isActive else { return }
 
-        if iface == a.vpnIf {
-            vpnWarning = nil
-            return
-        }
-        let message: String
-        if a.isFull {
-            message = "VPN-en ser ut til å være nede (internett går nå via \(iface.isEmpty ? "ingen rute" : iface)). "
-                + "Trafikk fra den andre enheten kan gå ut på vanlig internett. Stopp gatewayen, eller koble til VPN-en igjen og start på nytt."
+        if let message {
+            if vpnWarning == nil { NSSound.beep() }
+            vpnWarning = message
         } else {
-            message = "Ressursen nås ikke lenger via \(a.vpnIf) (\(iface.isEmpty ? "ingen rute" : "nå via \(iface)")). "
-                + "VPN-en kan ha falt ut eller koblet til på nytt. Stopp og start gatewayen på nytt."
+            vpnWarning = nil
         }
-        if vpnWarning == nil { NSSound.beep() }
-        vpnWarning = message
+    }
+
+    /// Returnerer en advarsel hvis oppsettet ikke lenger stemmer med det som ble startet.
+    private func checkHealth(_ a: GatewayInfo) async -> String? {
+        switch a.mode {
+        case .resource:
+            let iface = Shell.routeInterface(
+                await Shell.run("/sbin/route", ["-n", "get", Instructions.split(a.target).net]).out)
+            if iface == a.vpnIf { return nil }
+            return "Ressursen nås ikke lenger via \(a.vpnIf) (\(iface.isEmpty ? "ingen rute" : "nå via \(iface)")). "
+                + "VPN-en kan ha falt ut eller koblet til på nytt. Stopp og start gatewayen på nytt."
+
+        case .vpn:
+            for tunnel in a.vpnIfs {
+                let r = await Shell.run("/sbin/ifconfig", [tunnel])
+                if r.status != 0 || !r.out.contains("inet ") {
+                    return "VPN-tunnelen \(tunnel) er borte. VPN-en har falt ut eller koblet til på nytt, "
+                        + "og trafikken fra den andre enheten går nå ut på vanlig internett. Stopp gatewayen, eller koble til VPN-en og start på nytt."
+                }
+            }
+            if a.fullTunnel {
+                let iface = Shell.routeInterface(await Shell.run("/sbin/route", ["-n", "get", "1.1.1.1"]).out)
+                if !Self.isTunnel(iface) {
+                    return "VPN-en sender ikke lenger internett-trafikken gjennom tunnelen (går nå via \(iface.isEmpty ? "ingen rute" : iface)). "
+                        + "Trafikken fra den andre enheten går ut på vanlig internett. Stopp gatewayen, eller koble til VPN-en og start på nytt."
+                }
+            }
+            return nil
+
+        case .plain:
+            let iface = Shell.routeInterface(await Shell.run("/sbin/route", ["-n", "get", "1.1.1.1"]).out)
+            if Self.isTunnel(iface) {
+                return "En VPN som sender all trafikk gjennom tunnelen (\(iface)) er koblet til på Macen. "
+                    + "Den andre enheten får trolig ikke nett. Koble fra VPN-en, eller stopp og start på nytt med «Alt via VPN»."
+            }
+            return nil
+        }
+    }
+
+    static func isTunnel(_ iface: String) -> Bool {
+        iface.hasPrefix("utun") || iface.hasPrefix("ppp") || iface.hasPrefix("ipsec")
     }
 
     // MARK: - Hold Macen våken
