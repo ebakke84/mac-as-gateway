@@ -1,0 +1,44 @@
+name: Bygg
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sjekk scriptet
+        run: bash -n scripts/vpn-gateway.sh
+
+      - name: Bygg appen
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0"
+          fi
+          ./build.sh "$VERSION" "$GITHUB_RUN_NUMBER"
+
+      - name: Last opp DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacAsGateway
+          path: build/MacAsGateway.dmg
+
+      - name: Lag release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/MacAsGateway.dmg \
+            --title "Mac as Gateway $GITHUB_REF_NAME" \
+            --notes "Last ned **MacAsGateway.dmg**, åpne den og dra appen til Programmer. Se README for første oppstart."
