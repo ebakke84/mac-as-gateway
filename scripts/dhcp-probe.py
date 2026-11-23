@@ -78,7 +78,9 @@ def main() -> int:
     request = build_inform(xid, client_ip, mac)
     deadline = time.time() + 15
     while time.time() < deadline:
-        sock.sendto(request, (server_ip, 67))
+        # Broadcast ut på kabelen (IP_BOUND_IF), slik at serveren mottar den på
+        # sin kabelport – ikke via loopback, selv om begge ender er på samme Mac.
+        sock.sendto(request, ("255.255.255.255", 67))
         try:
             while True:
                 data, _ = sock.recvfrom(2048)
