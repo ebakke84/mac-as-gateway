@@ -18,7 +18,7 @@ Begge har to moduser:
 
 ## Installere appen
 
-1. Last ned `MacAsGateway.dmg` fra [Releases](../../releases). Du finner også det siste bygget under [Actions](../../actions).
+1. Last ned **[MacAsGateway.dmg](https://github.com/ebakke84/mac-as-gateway/releases/latest/download/MacAsGateway.dmg)** (siste bygg, se også [Releases](https://github.com/ebakke84/mac-as-gateway/releases)).
 2. Åpne DMG-en og dra **Mac as Gateway** til **Programmer**.
 3. **Første oppstart:** appen er ikke signert med et Apple-utviklersertifikat, så macOS blokkerer den først. Slik åpner du den:
    - Prøv å åpne appen, og trykk **Ferdig** eller **OK** i advarselen.
@@ -139,7 +139,7 @@ På en Mac med Xcode eller Command Line Tools (`xcode-select --install`):
 ./build.sh            # gir build/Mac as Gateway.app og build/MacAsGateway.dmg
 ```
 
-GitHub Actions bygger automatisk ved hver push til `main`. En tag som `v0.2.0` lager en release med DMG-en.
+GitHub Actions bygger automatisk ved hver push til `main` og oppdaterer releasen «latest» med den nye DMG-en. En tag som `v0.2.0` lager i tillegg en egen versjons-release.
 
 ```
 App/Sources/            SwiftUI-appen

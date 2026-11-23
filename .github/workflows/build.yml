@@ -24,7 +24,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="0.0.0"
+            VERSION="0.1.$GITHUB_RUN_NUMBER"
           fi
           ./build.sh "$VERSION" "$GITHUB_RUN_NUMBER"
 
@@ -34,7 +34,19 @@ jobs:
           name: MacAsGateway
           path: build/MacAsGateway.dmg
 
-      - name: Lag release
+      - name: Oppdater «latest»-release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag --yes 2>/dev/null || true
+          gh release create latest build/MacAsGateway.dmg \
+            --target "$GITHUB_SHA" \
+            --latest \
+            --title "Mac as Gateway (siste bygg, 0.1.$GITHUB_RUN_NUMBER)" \
+            --notes "Siste bygg fra main ($(git rev-parse --short HEAD)). Last ned **MacAsGateway.dmg**, åpne den og dra appen til Programmer. Se README for første oppstart."
+
+      - name: Lag versjons-release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
