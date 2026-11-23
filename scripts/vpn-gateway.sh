@@ -351,7 +351,7 @@ start_bootpd() {
   plutil -lint "$BOOTPD_PLIST" >/dev/null || die "Ugyldig DHCP-konfigurasjon."
   # NB: ikke -D – det ville slått på DHCP på alle nettverkskort. dhcp_enabled i
   # plist-en begrenser serveren til kabelporten.
-  nohup /usr/libexec/bootpd -d -f "$BOOTPD_PLIST" >"$BOOTPD_LOG" 2>&1 </dev/null &
+  nohup /usr/libexec/bootpd -d -v -f "$BOOTPD_PLIST" >"$BOOTPD_LOG" 2>&1 </dev/null &
   BOOTPD_PID=$!
   sleep 1
   kill -0 "$BOOTPD_PID" 2>/dev/null || { tail -n 5 "$BOOTPD_LOG" >&2 || true; return 1; }

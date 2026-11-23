@@ -68,12 +68,23 @@ echo "Klienten fikk: ${ip:-ingenting}"
 step "DHCP-pakken klienten fikk"
 ipconfig getpacket "$CLIENT_IF" | tee /tmp/packet.txt
 grep -q "router (ip_mult): {$NET.1}" /tmp/packet.txt
-# Option 43 vises som opaque-data; sjekk at bytene er der (uavhengig av formatering)
-tr -d ' \n:{}' < /tmp/packet.txt | tr 'A-F' 'a-f' | sed 's/0x//g' | grep -q "$EXPECTED_43"
-echo "Option 43 = $EXPECTED_43 ✓"
 
 step "Tildelte adresser"
-cat /var/db/dhcpd_leases || true
+sudo ls -la /var/db | grep -i -E "lease|dhcp" || true
+cat /var/db/dhcpd_leases 2>/dev/null || echo "(ingen /var/db/dhcpd_leases)"
+
+step "Option 43 slik et UniFi-AP ber om den"
+# macOS sin egen DHCP-klient ber ikke om option 43, så vi bruker en testklient
+# som ber om den på samme måte som UniFi-enheter.
+sudo ipconfig set "$CLIENT_IF" NONE
+sudo ifconfig "$CLIENT_IF" inet "$NET.150" netmask 255.255.255.0
+sudo python3 scripts/dhcp-probe.py "$CLIENT_IF" "$NET.150" "$NET.1" | tee /tmp/probe.txt
+grep -q "^43=$EXPECTED_43$" /tmp/probe.txt
+grep -q "^3=$(printf '%02x' ${NET//./ } 1)$" /tmp/probe.txt
+echo "Option 43 = $EXPECTED_43 ✓"
+
+step "bootpd-logg"
+sudo tail -n 30 /var/log/vpn-gateway-bootpd.log || true
 
 step "stop og opprydding"
 sudo "$S" stop
