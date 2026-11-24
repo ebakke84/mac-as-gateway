@@ -20,6 +20,8 @@ Begge har tre moduser:
 | **Alt via VPN** | Bruker Macen som gateway | Gjennom VPN-en. Ved split-tunnel-VPN går det VPN-en ikke ruter ut på vanlig internett |
 | **Ren gateway** | Bruker Macen som gateway | Ut på vanlig internett via Macen. VPN-en brukes ikke |
 
+I de to siste modusene kan Macen også være **DHCP-server på kabelporten**, med option 43, f.eks. for å peke UniFi-enheter til kontrolleren. Se [DHCP-server på kabelporten](#dhcp-server-på-kabelporten).
+
 ## Installere appen
 
 1. Last ned **[MacAsGateway.dmg](https://github.com/ebakke84/mac-as-gateway/releases/latest/download/MacAsGateway.dmg)** (siste bygg, se også [Releases](https://github.com/ebakke84/mac-as-gateway/releases)).
@@ -59,6 +61,11 @@ sudo ./scripts/vpn-gateway.sh start 10.20.30.40          # én ressurs
 sudo ./scripts/vpn-gateway.sh start 10.20.0.0/16 en0     # subnett og valgt LAN-kort
 sudo ./scripts/vpn-gateway.sh start full                 # alt via VPN
 sudo ./scripts/vpn-gateway.sh start plain                # ren gateway, uten VPN
+
+# Ren gateway med DHCP på kabelporten en5 og option 43 til UniFi-kontrolleren 10.0.0.5
+sudo ./scripts/vpn-gateway.sh start plain en5 --dhcp 192.168.50.1 --unifi 10.0.0.5
+# Alt via VPN med DHCP, egen DNS og option 43 som rå hex
+sudo ./scripts/vpn-gateway.sh start full en5 --dhcp 192.168.50.1 --dns 1.1.1.1 --opt43 0104c0a8010a
 
 ./scripts/vpn-gateway.sh status
 ./scripts/vpn-gateway.sh detect 10.20.30.40              # sjekk uten å endre noe
@@ -136,6 +143,31 @@ Viktig om «Alt via VPN»:
 - **Lavere hastighet.** All trafikk går via Macen. Kablet nettverk på Macen hjelper.
 - **Nettilgangen avhenger av Macen.** Går Macen i dvale eller stoppes gatewayen, mister enheten nettet til du setter gatewayen tilbake.
 
+## DHCP-server på kabelporten
+
+Med «Alt via VPN» eller «Ren gateway» kan du slå på **DHCP-server på kabelporten**. Det er nyttig når du skal sette opp utstyr som kobles rett i Macen med kabel, f.eks. UniFi-aksesspunkter.
+
+```
+UniFi-AP ──kabel──▶ Mac (en5, 192.168.50.1, DHCP) ──NAT──▶ Wi-Fi / VPN ──▶ UniFi-kontroller
+```
+
+- Kabelporten (innebygd Ethernet, USB- eller Thunderbolt-adapter) får sitt eget nett, standard `192.168.50.1/24`.
+- Enhetene får adresse `.100–.200` (eller `.10–.99` hvis Macen selv har en adresse i det området), med Macen som gateway.
+- **DNS:** tomt felt gir VPN-ens DNS (Alt via VPN) eller ruterens adresse (Ren gateway). Du kan skrive egne, skilt med komma.
+- **Option 43:**
+  - **UniFi-kontroller:** skriv kontrollerens IP, så lager appen riktig verdi: `01 04` + IP-adressen i hex. Eksempel: 192.168.15.10 blir `0104c0a80f0a`.
+  - **Egen hex:** for annet utstyr. Kolon og mellomrom er lov.
+- Mens gatewayen kjører, viser appen enhetene som har fått adresse.
+- Ved stopp fjernes adressen fra kabelporten, og porten settes tilbake slik den var.
+
+Viktig:
+
+- **Koble aldri kabelporten til et nett som allerede har en DHCP-server**, f.eks. hjemmeruteren. Da kan enheter der få feil adresse. DHCP-serveren kjører bare på kabelporten du velger, aldri på Wi-Fi.
+- Kabelporten kan ikke være den samme som Macen bruker for å nå internett. Kabelnettet kan heller ikke være det samme nettet som Wi-Fi-en.
+- Internettdeling i macOS bruker den samme DHCP-serveren og må være slått av.
+
+Dette testes automatisk på en ekte Mac i GitHub Actions ved hver endring. Testen lager et virtuelt kabelpar, starter gatewayen med DHCP, og en testklient som oppfører seg som et UniFi-AP sjekker at den får adresse, gateway, DNS og riktig option 43.
+
 ## Feilsøking
 
 - **Den andre enheten når ikke Macen.** Enkelte VPN-klienter (f.eks. Cisco Secure Client, GlobalProtect, Zscaler) har «local LAN access» av eller egne brannmurregler. Test med `ping <Mac-IP>` fra den andre enheten mens VPN-en er oppe.
@@ -159,5 +191,7 @@ App/Sources/            SwiftUI-appen
 App/Info.plist          App-metadata
 App/AppIcon.png         Ikon (1024×1024)
 scripts/vpn-gateway.sh  Scriptet som gjør jobben
+scripts/ci-test.sh      Ende-til-ende-test (kjøres på en Mac i GitHub Actions)
+scripts/dhcp-probe.py   DHCP-testklient som ber om option 43 som et UniFi-AP
 build.sh                Bygger .app og .dmg
 ```
