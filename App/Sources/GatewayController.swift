@@ -11,11 +11,22 @@ final class GatewayController: ObservableObject {
     @Published var lanInterface: String { didSet { save(); schedulePreview() } }
     @Published var keepAwake: Bool { didSet { save(); updateCaffeinate() } }
 
+    // DHCP-server på kabelporten
+    @Published var dhcpEnabled: Bool { didSet { save(); schedulePreview() } }
+    @Published var dhcpInterface: String { didSet { save(); schedulePreview() } }
+    @Published var dhcpAddress: String { didSet { save(); schedulePreview() } }
+    @Published var dhcpDNS: String { didSet { save(); schedulePreview() } }
+    @Published var opt43Kind: Option43Kind { didSet { save(); schedulePreview() } }
+    @Published var unifiController: String { didSet { save(); schedulePreview() } }
+    @Published var opt43Hex: String { didSet { save(); schedulePreview() } }
+
     // Tilstand
     @Published private(set) var active: GatewayInfo?
     @Published private(set) var preview: GatewayInfo?
     @Published private(set) var previewError: String?
     @Published private(set) var interfaces: [NetInterface] = []
+    @Published private(set) var hardwarePorts: [NetInterface] = []
+    @Published private(set) var leases: [DhcpLease] = []
     @Published private(set) var busy = false
     @Published private(set) var vpnWarning: String?
     @Published private(set) var log = ""
@@ -31,6 +42,13 @@ final class GatewayController: ObservableObject {
         target = d.string(forKey: "target") ?? ""
         lanInterface = d.string(forKey: "lanInterface") ?? ""
         keepAwake = d.object(forKey: "keepAwake") as? Bool ?? true
+        dhcpEnabled = d.bool(forKey: "dhcpEnabled")
+        dhcpInterface = d.string(forKey: "dhcpInterface") ?? ""
+        dhcpAddress = d.string(forKey: "dhcpAddress") ?? "192.168.50.1"
+        dhcpDNS = d.string(forKey: "dhcpDNS") ?? ""
+        opt43Kind = Option43Kind(rawValue: d.string(forKey: "opt43Kind") ?? "") ?? .none
+        unifiController = d.string(forKey: "unifiController") ?? ""
+        opt43Hex = d.string(forKey: "opt43Hex") ?? ""
 
         refreshActive()
         updateCaffeinate()
@@ -50,15 +68,82 @@ final class GatewayController: ObservableObject {
 
     var effectiveTarget: String { mode.scriptTarget ?? trimmedTarget }
 
+    /// DHCP er bare mulig når andre enheter bruker Macen som gateway.
+    var usesDHCP: Bool { dhcpEnabled && mode != .resource }
+
     var canStart: Bool {
         guard !busy, !isActive else { return false }
-        return mode != .resource || Instructions.isValidTarget(trimmedTarget)
+        if mode == .resource { return Instructions.isValidTarget(trimmedTarget) }
+        if usesDHCP { return dhcpProblem == nil }
+        return true
+    }
+
+    /// Feil i DHCP-innstillingene, eller nil hvis alt ser riktig ut.
+    var dhcpProblem: String? {
+        guard usesDHCP else { return nil }
+        if dhcpInterface.isEmpty { return "Velg kabelporten DHCP-serveren skal kjøre på." }
+        if !DhcpHelpers.isValidMacAddress(dhcpAddress.trimmed) {
+            return "Skriv en gyldig adresse for Macen på kabelporten, f.eks. 192.168.50.1."
+        }
+        let dns = dhcpDNS.trimmed
+        if !dns.isEmpty {
+            for d in dns.split(separator: ",") {
+                let s = d.trimmingCharacters(in: .whitespaces)
+                if !Instructions.isValidTarget(s) || s.contains("/") { return "Ugyldig DNS-adresse: \(s)" }
+            }
+        }
+        switch opt43Kind {
+        case .none: break
+        case .unifi:
+            if DhcpHelpers.unifiHex(unifiController.trimmed) == nil {
+                return "Skriv IP-adressen til UniFi-kontrolleren."
+            }
+        case .hex:
+            if !DhcpHelpers.isValidHex(opt43Hex) {
+                return "Option 43 må være hex med et helt antall byte, f.eks. 0104c0a8010a."
+            }
+        }
+        return nil
+    }
+
+    /// Option 43 slik den vil bli sendt (hex), eller nil.
+    var opt43Preview: String? {
+        switch opt43Kind {
+        case .none: return nil
+        case .unifi: return DhcpHelpers.unifiHex(unifiController.trimmed)
+        case .hex: return DhcpHelpers.isValidHex(opt43Hex) ? DhcpHelpers.normalizedHex(opt43Hex) : nil
+        }
+    }
+
+    /// Argumentene etter «start»/«detect».
+    private var scriptArgs: [String] {
+        var args = [effectiveTarget]
+        if usesDHCP {
+            args.append(dhcpInterface)
+            args += ["--dhcp", dhcpAddress.trimmed]
+            let dns = dhcpDNS.filter { !$0.isWhitespace }
+            if !dns.isEmpty { args += ["--dns", dns] }
+            switch opt43Kind {
+            case .none: break
+            case .unifi: args += ["--unifi", unifiController.trimmed]
+            case .hex: args += ["--opt43", DhcpHelpers.normalizedHex(opt43Hex)]
+            }
+        } else if !lanInterface.isEmpty {
+            args.append(lanInterface)
+        }
+        return args
+    }
+
+    /// Kabelporter som kan brukes til DHCP (alt unntatt Wi-Fi og Macens egen internettforbindelse).
+    var dhcpPortChoices: [NetInterface] {
+        let uplink = preview?.uplinkIf ?? ""
+        return hardwarePorts.filter { !$0.name.localizedCaseInsensitiveContains("Wi-Fi") && $0.device != uplink }
     }
 
     /// «Wi-Fi (en0)» hvis kortet er kjent, ellers bare «en0».
     func describeInterface(_ device: String) -> String {
         guard !device.isEmpty else { return "?" }
-        if let iface = interfaces.first(where: { $0.device == device }) {
+        if let iface = hardwarePorts.first(where: { $0.device == device }) {
             return "\(iface.name) (\(device))"
         }
         return device
@@ -76,10 +161,10 @@ final class GatewayController: ObservableObject {
         errorMessage = nil
         defer { busy = false }
 
-        var args = ["start", effectiveTarget]
-        if !lanInterface.isEmpty { args.append(lanInterface) }
-        let result = await runScriptAsAdmin(args)
-        record(mode == .resource ? "Start (\(effectiveTarget))" : "Start (\(mode.title))", result)
+        let result = await runScriptAsAdmin(["start"] + scriptArgs)
+        var what = mode == .resource ? "Start (\(effectiveTarget))" : "Start (\(mode.title))"
+        if usesDHCP { what += " med DHCP på \(dhcpInterface)" }
+        record(what, result)
         refreshActive()
 
         if result.status == 0 {
@@ -145,12 +230,15 @@ final class GatewayController: ObservableObject {
             }
         }
         guard !scriptPath.isEmpty else { return }
+        if let problem = dhcpProblem {
+            preview = nil
+            previewError = problem
+            return
+        }
 
-        var args = [scriptPath, "detect", effectiveTarget]
-        if !lanInterface.isEmpty { args.append(lanInterface) }
-        let requested = effectiveTarget
-        let result = await Shell.run("/bin/bash", args)
-        guard requested == effectiveTarget else { return } // innstillingene er endret i mellomtiden
+        let requested = scriptArgs
+        let result = await Shell.run("/bin/bash", [scriptPath, "detect"] + requested)
+        guard requested == scriptArgs else { return } // innstillingene er endret i mellomtiden
 
         if result.status == 0 {
             preview = GatewayInfo(Shell.parseKeyValues(result.out))
@@ -176,18 +264,27 @@ final class GatewayController: ObservableObject {
             }
         }
 
-        var found: [NetInterface] = []
+        var all: [NetInterface] = []
         for entry in names {
             let r = await Shell.run("/usr/sbin/ipconfig", ["getifaddr", entry.device])
-            let ip = r.out.trimmingCharacters(in: .whitespacesAndNewlines)
-            if r.status == 0, !ip.isEmpty {
-                found.append(NetInterface(device: entry.device, name: entry.name, ip: ip))
-            }
+            let ip = r.status == 0 ? r.out.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            all.append(NetInterface(device: entry.device, name: entry.name, ip: ip))
         }
-        interfaces = found
-        if !lanInterface.isEmpty, !found.contains(where: { $0.device == lanInterface }) {
+        hardwarePorts = all
+        interfaces = all.filter { !$0.ip.isEmpty }
+        if !lanInterface.isEmpty, !interfaces.contains(where: { $0.device == lanInterface }) {
             lanInterface = ""
         }
+        // Velg en kabelport automatisk første gang (Ethernet/USB/Thunderbolt-adapter)
+        if dhcpInterface.isEmpty || !all.contains(where: { $0.device == dhcpInterface }) {
+            dhcpInterface = dhcpPortChoices.first(where: { $0.ip.isEmpty })?.device
+                ?? dhcpPortChoices.first?.device ?? ""
+        }
+    }
+
+    /// Oppdaterer lista over nettverkskort (f.eks. etter at en USB-adapter er satt i).
+    func reloadInterfaces() {
+        Task { await loadInterfaces() }
     }
 
     // MARK: - Overvåking
@@ -215,7 +312,15 @@ final class GatewayController: ObservableObject {
         }
         if !wasActive { updateCaffeinate() }
 
-        let message = await checkHealth(a)
+        leases = a.dhcp ? DhcpLease.load(prefix: DhcpHelpers.prefix(of: a.dhcpIp)) : []
+
+        var message = await checkHealth(a)
+        if message == nil, a.dhcp, !a.bootpdPid.isEmpty {
+            let ps = await Shell.run("/bin/ps", ["-p", a.bootpdPid, "-o", "comm="])
+            if !ps.out.contains("bootpd") {
+                message = "DHCP-serveren på \(a.lanIf) har stoppet. Enheter som kobles til nå, får ikke adresse. Stopp og start gatewayen på nytt."
+            }
+        }
         guard isActive else { return }
 
         if let message {
@@ -307,5 +412,16 @@ final class GatewayController: ObservableObject {
         d.set(target, forKey: "target")
         d.set(lanInterface, forKey: "lanInterface")
         d.set(keepAwake, forKey: "keepAwake")
+        d.set(dhcpEnabled, forKey: "dhcpEnabled")
+        d.set(dhcpInterface, forKey: "dhcpInterface")
+        d.set(dhcpAddress, forKey: "dhcpAddress")
+        d.set(dhcpDNS, forKey: "dhcpDNS")
+        d.set(opt43Kind.rawValue, forKey: "opt43Kind")
+        d.set(unifiController, forKey: "unifiController")
+        d.set(opt43Hex, forKey: "opt43Hex")
     }
+}
+
+extension String {
+    var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 }

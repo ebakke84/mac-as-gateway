@@ -44,7 +44,7 @@ struct NetInterface: Identifiable, Hashable {
     let ip: String
 
     var id: String { device }
-    var label: String { "\(name) (\(device)) – \(ip)" }
+    var label: String { ip.isEmpty ? "\(name) (\(device))" : "\(name) (\(device)) – \(ip)" }
 }
 
 /// Resultatet av `vpn-gateway.sh detect`, eller innholdet i tilstandsfilen når gatewayen kjører.
@@ -64,6 +64,16 @@ struct GatewayInfo: Equatable {
     var vpnDns = ""
     var warning = ""
     var started: Date?
+
+    // DHCP-server på kabelporten
+    var dhcp = false
+    var dhcpIp = ""
+    var dhcpStart = ""
+    var dhcpEnd = ""
+    var dhcpDns: [String] = []
+    var opt43 = ""
+    var unifi = ""
+    var bootpdPid = ""
 
     /// Den andre enheten bruker Macen som gateway (ikke bare en rute til én ressurs).
     var isAllTraffic: Bool { mode != .resource }
@@ -92,6 +102,99 @@ struct GatewayInfo: Equatable {
         if let s = kv["STARTED"], let t = TimeInterval(s) {
             started = Date(timeIntervalSince1970: t)
         }
+        dhcp = kv["DHCP"] == "1"
+        dhcpIp = kv["DHCP_IP"] ?? ""
+        dhcpStart = kv["DHCP_START"] ?? ""
+        dhcpEnd = kv["DHCP_END"] ?? ""
+        dhcpDns = (kv["DHCP_DNS"] ?? "").split(separator: ",").map(String.init)
+        opt43 = kv["OPT43"] ?? ""
+        unifi = kv["UNIFI"] ?? ""
+        bootpdPid = kv["BOOTPD_PID"] ?? ""
+    }
+}
+
+enum Option43Kind: String, CaseIterable, Identifiable {
+    case none
+    case unifi
+    case hex
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .none: return "Ingen"
+        case .unifi: return "UniFi-kontroller"
+        case .hex: return "Egen hex"
+        }
+    }
+}
+
+struct DhcpLease: Identifiable, Hashable {
+    let name: String
+    let ip: String
+    let mac: String
+    var id: String { mac + ip }
+
+    /// Leser /var/db/dhcpd_leases og gir gyldige leases i nettet `prefix` (f.eks. "192.168.50.").
+    static func load(prefix: String, path: String = "/var/db/dhcpd_leases") -> [DhcpLease] {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+        let now = Date().timeIntervalSince1970
+        var result: [DhcpLease] = []
+        for block in text.components(separatedBy: "}") {
+            var kv: [String: String] = [:]
+            for line in block.split(separator: "\n") {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                guard let eq = t.firstIndex(of: "=") else { continue }
+                kv[String(t[..<eq])] = String(t[t.index(after: eq)...])
+            }
+            guard let ip = kv["ip_address"], ip.hasPrefix(prefix) else { continue }
+            if let l = kv["lease"], let expiry = UInt64(l.replacingOccurrences(of: "0x", with: ""), radix: 16),
+               TimeInterval(expiry) < now {
+                continue
+            }
+            var mac = kv["hw_address"] ?? ""
+            if let comma = mac.firstIndex(of: ",") { mac = String(mac[mac.index(after: comma)...]) }
+            result.append(DhcpLease(name: kv["name"] ?? "", ip: ip, mac: mac))
+        }
+        return result.sorted {
+            (Int($0.ip.split(separator: ".").last ?? "") ?? 0) < (Int($1.ip.split(separator: ".").last ?? "") ?? 0)
+        }
+    }
+}
+
+enum DhcpHelpers {
+    /// Option 43 for UniFi: sub-option 1, lengde 4, kontrollerens IPv4-adresse.
+    static func unifiHex(_ ip: String) -> String? {
+        guard Instructions.isValidTarget(ip), !ip.contains("/") else { return nil }
+        return "0104" + ip.split(separator: ".").map { String(format: "%02x", Int($0) ?? 0) }.joined()
+    }
+
+    static func normalizedHex(_ s: String) -> String {
+        s.lowercased().filter { !" :.-".contains($0) }
+    }
+
+    static func isValidHex(_ s: String) -> Bool {
+        let h = normalizedHex(s)
+        return !h.isEmpty && h.count % 2 == 0 && h.count <= 510 && h.allSatisfy { $0.isHexDigit }
+    }
+
+    /// «a b c d» fra «a.b.c.» — de tre første oktettene.
+    static func prefix(of ip: String) -> String {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4 else { return ip }
+        return parts.prefix(3).joined(separator: ".") + "."
+    }
+
+    static func range(for ip: String) -> (String, String) {
+        let p = prefix(of: ip)
+        let last = Int(ip.split(separator: ".").last ?? "") ?? 1
+        return (100...200).contains(last) ? (p + "10", p + "99") : (p + "100", p + "200")
+    }
+
+    static func isValidMacAddress(_ ip: String) -> Bool {
+        guard Instructions.isValidTarget(ip), !ip.contains("/"),
+              let last = Int(ip.split(separator: ".").last ?? "") else { return false }
+        return (1...254).contains(last)
     }
 }
 

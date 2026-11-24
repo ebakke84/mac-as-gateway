@@ -87,10 +87,12 @@ struct ContentView: View {
                         }
                     }
 
-                    Picker("Lokalnett", selection: $c.lanInterface) {
-                        Text("Automatisk").tag("")
-                        ForEach(c.interfaces) { iface in
-                            Text(iface.label).tag(iface.device)
+                    if !c.usesDHCP {
+                        Picker("Lokalnett", selection: $c.lanInterface) {
+                            Text("Automatisk").tag("")
+                            ForEach(c.interfaces) { iface in
+                                Text(iface.label).tag(iface.device)
+                            }
                         }
                     }
 
@@ -99,6 +101,10 @@ struct ContentView: View {
                 .padding(8)
             } label: {
                 Text("Oppsett").font(.headline)
+            }
+
+            if c.mode != .resource {
+                dhcpSettings
             }
 
             previewView
@@ -123,6 +129,110 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - DHCP-innstillinger
+
+    private var dhcpSettings: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle(isOn: $c.dhcpEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("DHCP-server på kabelporten")
+                        Text("Enheter som kobles til kabelporten, får adresse, gateway, DNS og option 43 automatisk. Kabelporten får sitt eget nett, og trafikken går ut via Macen.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if c.dhcpEnabled {
+                    HStack {
+                        Picker("Kabelport", selection: $c.dhcpInterface) {
+                            if c.dhcpPortChoices.isEmpty {
+                                Text("Ingen kabelport funnet").tag("")
+                            }
+                            ForEach(c.dhcpPortChoices) { iface in
+                                Text(iface.label).tag(iface.device)
+                            }
+                        }
+                        Button {
+                            c.reloadInterfaces()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Oppdater lista, f.eks. etter at du har satt i en USB-adapter")
+                    }
+
+                    LabeledField("Macens adresse") {
+                        TextField("192.168.50.1", text: $c.dhcpAddress)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.body, design: .monospaced))
+                    } caption: {
+                        if DhcpHelpers.isValidMacAddress(c.dhcpAddress.trimmed) {
+                            let r = DhcpHelpers.range(for: c.dhcpAddress.trimmed)
+                            Text("Nettmaske 255.255.255.0. Deler ut \(r.0) – \(r.1).")
+                        }
+                    }
+
+                    LabeledField("DNS") {
+                        TextField("Automatisk", text: $c.dhcpDNS)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.body, design: .monospaced))
+                    } caption: {
+                        Text(c.mode == .vpn
+                             ? "Tomt = VPN-ens DNS. Flere adresser skilles med komma."
+                             : "Tomt = ruterens adresse. Flere adresser skilles med komma.")
+                    }
+
+                    LabeledField("Option 43") {
+                        Picker("Option 43", selection: $c.opt43Kind) {
+                            ForEach(Option43Kind.allCases) { kind in
+                                Text(kind.title).tag(kind)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    } caption: {
+                        EmptyView()
+                    }
+
+                    if c.opt43Kind == .unifi {
+                        LabeledField("UniFi-kontroller") {
+                            TextField("IP-adressen til kontrolleren, f.eks. 10.0.0.5", text: $c.unifiController)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.body, design: .monospaced))
+                        } caption: {
+                            if let hex = c.opt43Preview {
+                                Text("Sendes som option 43 = \(hex)")
+                            } else {
+                                Text("UniFi-enhetene får beskjed om å kontakte kontrolleren på denne adressen.")
+                            }
+                        }
+                    } else if c.opt43Kind == .hex {
+                        LabeledField("Verdi (hex)") {
+                            TextField("f.eks. 0104c0a8010a", text: $c.opt43Hex)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.body, design: .monospaced))
+                        } caption: {
+                            Text("Mellomrom og kolon er lov, f.eks. 01:04:c0:a8:01:0a.")
+                        }
+                    }
+
+                    Label {
+                        Text("Koble aldri kabelporten til et nett som allerede har en DHCP-server (f.eks. hjemmeruteren), da kan enheter der få feil adresse.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                    .font(.callout)
+                }
+            }
+            .padding(8)
+        } label: {
+            Text("DHCP").font(.headline)
+        }
+    }
+
     @ViewBuilder
     private var previewView: some View {
         if let error = c.previewError {
@@ -139,7 +249,9 @@ struct ContentView: View {
                 } icon: {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 }
-                Text("Macen har adressen \(p.lanIp) på \(p.lanIf). Den andre enheten skal bruke denne adressen.")
+                Text(p.dhcp
+                     ? "Kabelporten \(c.describeInterface(p.lanIf)) får adressen \(p.lanIp), og enhetene der får adresse \(p.dhcpStart) – \(p.dhcpEnd) automatisk. DNS: \(p.dhcpDns.joined(separator: ", "))."
+                     : "Macen har adressen \(p.lanIp) på \(p.lanIf). Den andre enheten skal bruke denne adressen.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if !p.warning.isEmpty {
@@ -186,7 +298,7 @@ struct ContentView: View {
                     if a.mode != .resource {
                         InfoRow("Internett via", c.describeInterface(a.uplinkIf))
                     }
-                    InfoRow("Macens adresse", "\(a.lanIp) på \(c.describeInterface(a.lanIf))")
+                    InfoRow(a.dhcp ? "Kabelport" : "Macens adresse", "\(a.lanIp) på \(c.describeInterface(a.lanIf))")
                     Text(routeSummary(a))
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -223,7 +335,56 @@ struct ContentView: View {
 
     @ViewBuilder
     private func clientInstructions(_ a: GatewayInfo) -> some View {
-        if a.isAllTraffic {
+        if a.dhcp {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Koble enhetene til \(c.describeInterface(a.lanIf)). De får dette automatisk:")
+                    .fixedSize(horizontal: false, vertical: true)
+                InfoRow("Adresser", "\(a.dhcpStart) – \(a.dhcpEnd)")
+                InfoRow("Nettmaske", "255.255.255.0")
+                InfoRow("Gateway", a.dhcpIp, copyable: true)
+                InfoRow("DNS", a.dhcpDns.joined(separator: ", "))
+                if !a.opt43.isEmpty {
+                    InfoRow("Option 43", a.opt43, copyable: true)
+                    if !a.unifi.isEmpty {
+                        InfoRow("", "→ UniFi-kontroller \(a.unifi)")
+                    }
+                }
+
+                Divider().padding(.vertical, 4)
+
+                Text("Tilkoblede enheter").font(.subheadline.weight(.medium))
+                if c.leases.isEmpty {
+                    Text("Ingen enheter har fått adresse ennå.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(c.leases) { lease in
+                        HStack(spacing: 12) {
+                            Text(lease.ip)
+                                .font(.system(.body, design: .monospaced))
+                                .frame(width: 120, alignment: .leading)
+                            Text(lease.mac)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Text(lease.name)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .textSelection(.enabled)
+                    }
+                }
+
+                if a.mode == .vpn {
+                    Label {
+                        Text("Hvis VPN-en faller ut, går trafikken fra enhetene ut på vanlig internett. Appen varsler hvis det skjer.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "info.circle").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .font(.callout)
+        } else if a.isAllTraffic {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Sett nettverkskortet på den andre enheten til manuelt (statisk) IP-oppsett:")
                     .fixedSize(horizontal: false, vertical: true)
@@ -369,6 +530,29 @@ struct InfoRow: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             if copyable { CopyButton(text: value) }
+        }
+    }
+}
+
+struct LabeledField<Content: View, Caption: View>: View {
+    let title: String
+    let content: Content
+    let caption: Caption
+
+    init(_ title: String, @ViewBuilder content: () -> Content, @ViewBuilder caption: () -> Caption) {
+        self.title = title
+        self.content = content()
+        self.caption = caption()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.subheadline.weight(.medium))
+            content
+            caption
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
