@@ -76,9 +76,8 @@ cat /var/db/dhcpd_leases 2>/dev/null || echo "(ingen /var/db/dhcpd_leases)"
 step "Option 43 slik et UniFi-AP ber om den"
 # macOS sin egen DHCP-klient ber ikke om option 43, så vi bruker en testklient
 # som ber om den på samme måte som UniFi-enheter.
-sudo ipconfig set "$CLIENT_IF" NONE
-sudo ifconfig "$CLIENT_IF" inet "$NET.150" netmask 255.255.255.0
-sudo python3 scripts/dhcp-probe.py "$CLIENT_IF" "$NET.150" "$NET.1" | tee /tmp/probe.txt
+sudo python3 scripts/dhcp-probe.py "$CLIENT_IF" | tee /tmp/probe.txt
+grep -q "^yiaddr=$NET\." /tmp/probe.txt
 grep -q "^43=$EXPECTED_43$" /tmp/probe.txt
 grep -q "^3=$(printf '%02x' ${NET//./ } 1)$" /tmp/probe.txt
 echo "Option 43 = $EXPECTED_43 ✓"
