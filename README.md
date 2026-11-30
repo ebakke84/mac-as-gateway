@@ -24,18 +24,62 @@ I de to siste modusene kan Macen også være **DHCP-server på kabelporten**, me
 
 ## Installere appen
 
-1. Last ned **[MacAsGateway.dmg](https://github.com/ebakke84/mac-as-gateway/releases/latest/download/MacAsGateway.dmg)** (siste bygg, se også [Releases](https://github.com/ebakke84/mac-as-gateway/releases)).
+Krever macOS 13 (Ventura) eller nyere. Appen fungerer på både Apple Silicon og Intel.
+
+Appen er ikke signert med et Apple-utviklersertifikat, så macOS blokkerer den til sperren er fjernet med `xattr`. Kommandoene under gjør dette for deg.
+
+### Installere med Terminal (enklest)
+
+Lim inn i Terminal:
+
+```bash
+curl -fL -o /tmp/MacAsGateway.dmg https://github.com/ebakke84/mac-as-gateway/releases/latest/download/MacAsGateway.dmg
+hdiutil attach -nobrowse -quiet -mountpoint /tmp/macgw /tmp/MacAsGateway.dmg
+cp -R "/tmp/macgw/Mac as Gateway.app" /Applications/
+hdiutil detach -quiet /tmp/macgw
+xattr -dr com.apple.quarantine "/Applications/Mac as Gateway.app"
+open "/Applications/Mac as Gateway.app"
+```
+
+Kommandoene laster ned siste versjon, legger appen i **Programmer**, fjerner macOS-sperren og starter appen. Senere finner du den i Programmer eller via Spotlight (⌘ + mellomrom, «Mac as Gateway»).
+
+### Installere manuelt
+
+1. Last ned **[MacAsGateway.dmg](https://github.com/ebakke84/mac-as-gateway/releases/latest/download/MacAsGateway.dmg)** (se også [Releases](https://github.com/ebakke84/mac-as-gateway/releases)).
 2. Åpne DMG-en og dra **Mac as Gateway** til **Programmer**.
-3. **Første oppstart:** appen er ikke signert med et Apple-utviklersertifikat, så macOS blokkerer den. Kjør dette i Terminal én gang:
+3. Kjør dette i Terminal, ellers blokkerer macOS appen:
 
    ```bash
    xattr -dr com.apple.quarantine "/Applications/Mac as Gateway.app"
    open "/Applications/Mac as Gateway.app"
    ```
 
-   Gjør det samme etter hver gang du laster ned en ny versjon.
+### Oppdatere til ny versjon
 
-Krever macOS 13 (Ventura) eller nyere. Appen fungerer på både Apple Silicon og Intel.
+Kjører gatewayen, trykker du **Stopp gateway** i appen først. Lim deretter inn i Terminal:
+
+```bash
+osascript -e 'quit app "Mac as Gateway"' 2>/dev/null
+curl -fL -o /tmp/MacAsGateway.dmg https://github.com/ebakke84/mac-as-gateway/releases/latest/download/MacAsGateway.dmg
+hdiutil attach -nobrowse -quiet -mountpoint /tmp/macgw /tmp/MacAsGateway.dmg
+rm -rf "/Applications/Mac as Gateway.app"
+cp -R "/tmp/macgw/Mac as Gateway.app" /Applications/
+hdiutil detach -quiet /tmp/macgw
+xattr -dr com.apple.quarantine "/Applications/Mac as Gateway.app"
+open "/Applications/Mac as Gateway.app"
+```
+
+Innstillingene dine blir med over. Hvilken versjon du har, ser du under **Mac as Gateway → Om Mac as Gateway** i menylinjen. Versjonen på GitHub står på [Releases](https://github.com/ebakke84/mac-as-gateway/releases).
+
+### Avinstallere
+
+Stopp gatewayen i appen først, og kjør deretter:
+
+```bash
+osascript -e 'quit app "Mac as Gateway"' 2>/dev/null
+rm -rf "/Applications/Mac as Gateway.app"
+defaults delete io.github.ebakke84.mac-as-gateway 2>/dev/null
+```
 
 ## Bruke appen
 
@@ -176,8 +220,16 @@ Dette testes automatisk på en ekte Mac i GitHub Actions ved hver endring. Teste
 - **Start feiler.** Feiler noe underveis, setter scriptet tilbake alt det rakk å endre (forwarding, pf-regler, kabelportens adresse, DHCP-serveren), så Macen aldri blir stående halvveis konfigurert. Feilmeldingen står i appens logg.
 - **Macen eller appen krasjet mens gatewayen kjørte.** Etter omstart av Macen er alt borte av seg selv. Uten omstart kan du bare starte på nytt: en gjenglemt DHCP-server fra forrige gang stoppes automatisk.
 - **Enheter på kabelporten får ikke adresse.** Se loggen med `sudo cat /var/log/vpn-gateway-bootpd.log`. Sjekk at Internettdeling er av, og at det ikke er en annen DHCP-server på kabelen (da slår DHCP-serveren seg av for å ikke lage kluss).
-- **Appen åpner ikke.** Se «Første oppstart» under Installere appen.
+- **Appen åpner ikke** («kan ikke åpnes» / «skadet»). macOS-sperren er ikke fjernet. Kjør `xattr -dr com.apple.quarantine "/Applications/Mac as Gateway.app"` (se [Installere appen](#installere-appen)).
 - **Sjekk regelverket.** Mange bedrifts-VPN-er har regler mot å dele tilgangen med andre enheter. Avklar med IT før du bruker dette mot en jobb-VPN.
+
+## Endringer
+
+- **0.1.13:** Gjennomgang og opprydding. Feiler start underveis, rulles alt tilbake. En gjenglemt DHCP-server etter krasj stoppes automatisk. VPN-ens DNS hentes fra tunnelen. Ressurs-IP valideres også i Terminal. Scriptet bruker bare systemverktøy. Appen foreslår aldri Macens internettport som DHCP-port. Flere tester på ekte Mac.
+- **0.1.12:** Forbedret byggescript (`ditto`, signering uten `--deep`, nye forsøk for `hdiutil`).
+- **0.1.11:** DHCP-server på kabelporten med option 43 (UniFi-kontroller eller egen hex), og visning av tilkoblede enheter.
+- **0.1.4:** Tre moduser: Én ressurs via VPN, Alt via VPN (også split-tunnel) og Ren gateway.
+- **0.1.3:** Første versjon av appen.
 
 ## Bygge selv
 
