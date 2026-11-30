@@ -37,7 +37,7 @@ jobs:
           ./build.sh "$VERSION" "$GITHUB_RUN_NUMBER"
 
       - name: Last opp DMG
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: MacAsGateway
           path: build/MacAsGateway.dmg

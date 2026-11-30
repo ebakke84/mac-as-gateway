@@ -171,8 +171,11 @@ Dette testes automatisk på en ekte Mac i GitHub Actions ved hver endring. Teste
 ## Feilsøking
 
 - **Den andre enheten når ikke Macen.** Enkelte VPN-klienter (f.eks. Cisco Secure Client, GlobalProtect, Zscaler) har «local LAN access» av eller egne brannmurregler. Test med `ping <Mac-IP>` fra den andre enheten mens VPN-en er oppe.
-- **Interne DNS-navn virker ikke.** Den andre enheten bruker ikke VPN-ens DNS. Bruk IP-adressen, legg navnet i `hosts`-filen, eller bruk VPN-ens DNS (full tunnel).
+- **Interne DNS-navn virker ikke.** Den andre enheten bruker ikke VPN-ens DNS. Bruk IP-adressen, legg navnet i `hosts`-filen, eller bruk VPN-ens DNS («Alt via VPN», eller DHCP, som deler den ut automatisk).
 - **VPN-en koblet til på nytt.** Tunnelen kan få et nytt navn (`utun3` blir `utun5`). Stopp og start gatewayen på nytt.
+- **Start feiler.** Feiler noe underveis, setter scriptet tilbake alt det rakk å endre (forwarding, pf-regler, kabelportens adresse, DHCP-serveren), så Macen aldri blir stående halvveis konfigurert. Feilmeldingen står i appens logg.
+- **Macen eller appen krasjet mens gatewayen kjørte.** Etter omstart av Macen er alt borte av seg selv. Uten omstart kan du bare starte på nytt: en gjenglemt DHCP-server fra forrige gang stoppes automatisk.
+- **Enheter på kabelporten får ikke adresse.** Se loggen med `sudo cat /var/log/vpn-gateway-bootpd.log`. Sjekk at Internettdeling er av, og at det ikke er en annen DHCP-server på kabelen (da slår DHCP-serveren seg av for å ikke lage kluss).
 - **Appen åpner ikke.** Se «Første oppstart» under Installere appen.
 - **Sjekk regelverket.** Mange bedrifts-VPN-er har regler mot å dele tilgangen med andre enheter. Avklar med IT før du bruker dette mot en jobb-VPN.
 

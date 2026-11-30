@@ -36,6 +36,26 @@ sudo ifconfig "$SERVER_IF" peer "$CLIENT_IF"
 sudo ifconfig "$SERVER_IF" up
 sudo ifconfig "$CLIENT_IF" up
 
+step "pf-regler for «Én ressurs» og «Alt via VPN» på ekte pfctl"
+# Runneren har ingen VPN, men pf godtar regler for tunneler som ikke finnes ennå.
+sudo env VPN_GATEWAY_SOURCE_ONLY=1 bash -c '
+  set -euo pipefail
+  source scripts/vpn-gateway.sh
+  A=com.apple/251.VpnGatewayTest
+  for MODE in resource vpn; do
+    VPN_IFS=utun98,utun99; LAN_IF=feth0; UPLINK_IF=en0
+    echo "--- $MODE"
+    pf_rules | tee /dev/stderr | pfctl -q -a "$A" -f -
+    pfctl -a "$A" -s nat 2>/dev/null | grep -q "nat on utun99"
+  done
+  pfctl -a "$A" -s nat 2>/dev/null | grep -q "nat on en0"
+  pfctl -q -a "$A" -F all
+'
+
+step "Ugyldig ressurs avvises"
+if "$S" detect 999.1.1.1 2>/dev/null; then echo "Burde feilet"; exit 1; fi
+if "$S" detect 10.0.0.0/33 2>/dev/null; then echo "Burde feilet"; exit 1; fi
+
 step "detect (uten sudo)"
 "$S" detect plain "$SERVER_IF" --dhcp "$NET.1" --unifi "$UNIFI"
 
@@ -92,5 +112,34 @@ if ifconfig "$SERVER_IF" | grep -q "inet $NET.1 "; then echo "Adressen ble ikke 
 [[ $(sysctl -n net.inet.ip.forwarding) == "$FWD_BEFORE" ]]
 [[ -z $(sudo pfctl -a com.apple/250.VpnGateway -s nat 2>/dev/null) ]]
 [[ ! -f /var/run/vpn-gateway.state ]]
+
+step "Gjenoppretting etter krasj (tilstandsfil borte, DHCP-server gjenglemt)"
+sudo "$S" start plain "$SERVER_IF" --dhcp "$NET.1" >/dev/null
+OLD_PID=$(sed -n 's/^BOOTPD_PID=//p' /var/run/vpn-gateway.state)
+sudo rm -f /var/run/vpn-gateway.state          # simulerer at Macen/appen krasjet
+"$S" detect plain "$SERVER_IF" --dhcp "$NET.1" | grep "^WARN=.*gjenglemt"
+sudo "$S" start plain "$SERVER_IF" --dhcp "$NET.1" >/dev/null
+if ps -p "$OLD_PID" >/dev/null; then echo "Gammel bootpd ble ikke stoppet"; exit 1; fi
+[[ $(pgrep -x bootpd | wc -l | tr -d ' ') == 1 ]]
+sudo "$S" stop >/dev/null
+if pgrep -x bootpd; then echo "bootpd kjører fortsatt"; exit 1; fi
+sudo sysctl -w net.inet.ip.forwarding="$FWD_BEFORE" >/dev/null   # første kjøring ble aldri stoppet
+
+step "Tilbakerulling når start feiler underveis"
+# Port 67 opptatt av en annen prosess => bootpd kan ikke starte => alt skal rulles tilbake
+sudo python3 -c 'import socket,time; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("0.0.0.0",67)); time.sleep(30)' &
+BLOCKER=$!
+sleep 1
+if sudo "$S" start plain "$SERVER_IF" --dhcp "$NET.1"; then
+  echo "(bootpd startet likevel; hopper over tilbakerullingssjekken)"
+  sudo "$S" stop >/dev/null
+else
+  [[ ! -f /var/run/vpn-gateway.state ]]
+  [[ $(sysctl -n net.inet.ip.forwarding) == "$FWD_BEFORE" ]]
+  if ifconfig "$SERVER_IF" | grep -q "inet $NET.1 "; then echo "Adressen ble ikke fjernet"; exit 1; fi
+  [[ -z $(sudo pfctl -a com.apple/250.VpnGateway -s nat 2>/dev/null) ]]
+  echo "Tilbakerulling OK"
+fi
+sudo kill "$BLOCKER" 2>/dev/null || true
 
 step "ALT OK"

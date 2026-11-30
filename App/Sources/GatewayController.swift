@@ -26,6 +26,8 @@ final class GatewayController: ObservableObject {
     @Published private(set) var previewError: String?
     @Published private(set) var interfaces: [NetInterface] = []
     @Published private(set) var hardwarePorts: [NetInterface] = []
+    /// Kortet Macen selv bruker for å nå internett (første default-rute som ikke er en tunnel).
+    @Published private(set) var uplinkDevice = ""
     @Published private(set) var leases: [DhcpLease] = []
     @Published private(set) var busy = false
     @Published private(set) var vpnWarning: String?
@@ -136,7 +138,7 @@ final class GatewayController: ObservableObject {
 
     /// Kabelporter som kan brukes til DHCP (alt unntatt Wi-Fi og Macens egen internettforbindelse).
     var dhcpPortChoices: [NetInterface] {
-        let uplink = preview?.uplinkIf ?? ""
+        let uplink = uplinkDevice.isEmpty ? (preview?.uplinkIf ?? "") : uplinkDevice
         return hardwarePorts.filter { !$0.name.localizedCaseInsensitiveContains("Wi-Fi") && $0.device != uplink }
     }
 
@@ -270,6 +272,11 @@ final class GatewayController: ObservableObject {
             let ip = r.status == 0 ? r.out.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             all.append(NetInterface(device: entry.device, name: entry.name, ip: ip))
         }
+        let routes = await Shell.run("/usr/sbin/netstat", ["-rn", "-f", "inet"])
+        uplinkDevice = routes.out.split(separator: "\n")
+            .map { $0.split(separator: " ", omittingEmptySubsequences: true).map(String.init) }
+            .first { $0.count >= 4 && $0[0] == "default" && !Self.isTunnel($0[3]) }?[3] ?? ""
+
         hardwarePorts = all
         interfaces = all.filter { !$0.ip.isEmpty }
         if !lanInterface.isEmpty, !interfaces.contains(where: { $0.device == lanInterface }) {

@@ -30,6 +30,8 @@
 # ville brukt, som KEY=VALUE-linjer (brukes av Mac as Gateway-appen).
 
 set -euo pipefail
+# Bare systemets egne verktøy – scriptet kjører som root
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 ANCHOR="com.apple/250.VpnGateway"   # lastes via nat-/scrub-anchor "com.apple/*" i standard /etc/pf.conf
 STATE="/var/run/vpn-gateway.state"
@@ -75,6 +77,20 @@ tunnels_with_ipv4() {
   done
 }
 
+# DNS-serveren VPN-en har satt opp: første IPv4-navnetjener i en resolver som er
+# knyttet til en tunnel. Faller tilbake til første IPv4-navnetjener i det hele tatt.
+vpn_dns() {
+  { scutil --dns 2>/dev/null || true; } | awk '
+    function flush() { if (ns != "" && ifc ~ /^(utun|ppp|ipsec)/) { print ns; found = 1; exit } }
+    /^resolver #/ { flush(); ns = ""; ifc = "" }
+    /nameserver\[[0-9]+\]/ {
+      if ($3 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { if (ns == "") ns = $3; if (first == "") first = $3 }
+    }
+    /if_index/ { if (match($0, /\([^)]*\)/)) ifc = substr($0, RSTART + 1, RLENGTH - 2) }
+    END { if (!found) { flush(); if (!found && first != "") print first } }
+  ' || true
+}
+
 # Første default-rute som ikke går via en tunnel: "<grensesnitt> <ruter>"
 physical_default() {
   { netstat -rn -f inet 2>/dev/null || true; } | awk '$1=="default"{print $4, $2}' \
@@ -116,8 +132,13 @@ detect() {
     plain)    MODE=plain ;;
     *)
       MODE=resource
-      [[ $TARGET =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]] \
-        || die "Ugyldig IP-adresse eller subnett: $TARGET"
+      local t_ip="${TARGET%%/*}" t_pre=""
+      [[ $TARGET == */* ]] && t_pre="${TARGET#*/}"
+      is_ipv4 "$t_ip" || die "Ugyldig IP-adresse eller subnett: $TARGET"
+      if [[ -n $t_pre ]]; then
+        [[ $t_pre =~ ^[0-9]{1,2}$ ]] && (( 10#$t_pre >= 1 && 10#$t_pre <= 32 )) \
+          || die "Ugyldig subnett-prefiks i $TARGET (må være /1–/32)."
+      fi
       ;;
   esac
   [[ -z $DHCP_IP || $MODE != resource ]] \
@@ -165,7 +186,7 @@ detect() {
     MSS=$(( MTU - 40 ))
   fi
   if [[ $MODE == vpn ]]; then
-    VPN_DNS=$(scutil --dns 2>/dev/null | awk '/nameserver\[0\]/{print $3; exit}' || true)
+    VPN_DNS=$(vpn_dns)
   fi
 
   if [[ -n $DHCP_IP ]]; then
@@ -204,9 +225,14 @@ detect_dhcp() {
       || die "$base.0/24 er det samme nettet som Macen bruker på $UPLINK_IF. Velg et annet, f.eks. 192.168.50.1."
   fi
 
-  # Ikke start oppå Internettdeling eller en annen DHCP-server
-  if pgrep -x bootpd >/dev/null 2>&1 && [[ ! -f $STATE ]]; then
-    die "En DHCP-server kjører allerede på Macen (f.eks. Internettdeling). Slå den av først."
+  # Ikke start oppå Internettdeling eller en annen DHCP-server. En gjenglemt
+  # DHCP-server fra oss selv (f.eks. etter krasj) stoppes i stedet av "start".
+  if [[ ! -f $STATE ]] && pgrep -x bootpd >/dev/null 2>&1; then
+    if stale_bootpd_pids | grep -q .; then
+      WARN="En gjenglemt DHCP-server fra en tidligere kjøring stoppes når gatewayen startes."
+    else
+      die "En DHCP-server kjører allerede på Macen (f.eks. Internettdeling). Slå den av først."
+    fi
   fi
 
   LAN_IP="$DHCP_IP"
@@ -323,6 +349,7 @@ configure_lan_if() {
   OLD_IF_ADDR=$(ipconfig getifaddr "$LAN_IF" 2>/dev/null || true)
   OLD_IF_MASK=$(ipconfig getoption "$LAN_IF" subnet_mask 2>/dev/null || true)
 
+  IF_CONFIGURED=1   # fra nå av må porten settes tilbake hvis noe feiler
   ifconfig "$LAN_IF" up 2>/dev/null || true
   ipconfig set "$LAN_IF" MANUAL "$DHCP_IP" 255.255.255.0 2>/dev/null || true
   local i
@@ -357,6 +384,12 @@ start_bootpd() {
   kill -0 "$BOOTPD_PID" 2>/dev/null || { tail -n 5 "$BOOTPD_LOG" >&2 || true; return 1; }
 }
 
+# bootpd-prosesser som bruker vår konfigurasjonsfil
+stale_bootpd_pids() {
+  { ps -axo pid=,args= 2>/dev/null || true; } \
+    | awk -v f="$BOOTPD_PLIST" '$2 == "/usr/libexec/bootpd" && index($0, f) {print $1}'
+}
+
 stop_bootpd() {
   local pid=$1
   if [[ -n $pid ]] && [[ $(ps -p "$pid" -o comm= 2>/dev/null || true) == *bootpd ]]; then
@@ -367,57 +400,77 @@ stop_bootpd() {
 
 # ---------- start / stop / status ----------
 
+# Setter tilbake alt "start" rakk å endre. Kjøres automatisk hvis start feiler
+# underveis (også ved uventede feil), så Macen aldri blir stående halvveis konfigurert.
+rollback() {
+  set +e
+  if [[ -n ${OLD_FWD:-} ]]; then sysctl -w net.inet.ip.forwarding="$OLD_FWD" >/dev/null; fi
+  if [[ -n ${OLD_REDIRECT:-} ]]; then sysctl -w net.inet.ip.redirect="$OLD_REDIRECT" >/dev/null; fi
+  pfctl -q -a "$ANCHOR" -F all 2>/dev/null
+  if [[ -n ${TOKEN:-} ]]; then pfctl -q -X "$TOKEN" 2>/dev/null; fi
+  stop_bootpd "${BOOTPD_PID:-}"
+  if [[ ${IF_CONFIGURED:-0} == 1 ]]; then
+    restore_lan_if "$LAN_IF" "$DHCP_IP" "$OLD_IF_METHOD" "$OLD_IF_ADDR" "$OLD_IF_MASK"
+  fi
+  rm -f "$STATE"
+}
+
+on_start_exit() {
+  local rc=$?
+  if [[ ${START_DONE:-0} != 1 ]]; then
+    rollback
+    echo "Ingenting er endret; Macens nettverksinnstillinger er satt tilbake." >&2
+  fi
+  exit "$rc"
+}
+
 start() {
   need_root
   [[ ! -f $STATE ]] || die "Gatewayen er allerede startet. Stopp den først."
   detect "$@"
   [[ -z $WARN ]] || echo "Advarsel: $WARN"
 
-  local old_fwd old_redirect="" token
-  OLD_IF_METHOD=""; OLD_IF_ADDR=""; OLD_IF_MASK=""; BOOTPD_PID=""
+  OLD_FWD=""; OLD_REDIRECT=""; TOKEN=""; BOOTPD_PID=""
+  OLD_IF_METHOD=""; OLD_IF_ADDR=""; OLD_IF_MASK=""; IF_CONFIGURED=0
+  START_DONE=0
+  trap on_start_exit EXIT
+
+  # Gjenglemt DHCP-server fra en tidligere kjøring (f.eks. etter krasj)
+  local pid
+  for pid in $(stale_bootpd_pids); do kill "$pid" 2>/dev/null || true; done
 
   if [[ -n $DHCP_IP ]]; then
     configure_lan_if
   fi
 
   # Slå på IP-forwarding (husk gammel verdi)
-  old_fwd=$(sysctl -n net.inet.ip.forwarding)
+  OLD_FWD=$(sysctl -n net.inet.ip.forwarding)
   sysctl -w net.inet.ip.forwarding=1 >/dev/null
 
   # Når trafikk går inn og ut av samme kort, ville Macen ellers sendt ICMP-redirect
   # og bedt den andre enheten gå rett til ruteren.
   if [[ $MODE != resource && $UPLINK_IF == "$LAN_IF" ]]; then
-    old_redirect=$(sysctl -n net.inet.ip.redirect)
+    OLD_REDIRECT=$(sysctl -n net.inet.ip.redirect)
     sysctl -w net.inet.ip.redirect=0 >/dev/null
   fi
 
-  rollback() {
-    sysctl -w net.inet.ip.forwarding="$old_fwd" >/dev/null
-    [[ -z $old_redirect ]] || sysctl -w net.inet.ip.redirect="$old_redirect" >/dev/null
-    pfctl -q -a "$ANCHOR" -F all 2>/dev/null || true
-    if [[ -n $DHCP_IP ]]; then
-      stop_bootpd "$BOOTPD_PID"
-      restore_lan_if "$LAN_IF" "$DHCP_IP" "$OLD_IF_METHOD" "$OLD_IF_ADDR" "$OLD_IF_MASK"
-    fi
-  }
+  pf_rules | pfctl -q -a "$ANCHOR" -f - || die "Klarte ikke å laste pf-reglene."
 
-  if ! pf_rules | pfctl -q -a "$ANCHOR" -f -; then
-    rollback; die "Klarte ikke å laste pf-reglene."
-  fi
-
-  if [[ -n $DHCP_IP ]] && ! start_bootpd; then
-    rollback; die "Klarte ikke å starte DHCP-serveren (se $BOOTPD_LOG)."
+  if [[ -n $DHCP_IP ]]; then
+    start_bootpd || die "Klarte ikke å starte DHCP-serveren (se $BOOTPD_LOG)."
   fi
 
   # Slå på pf med referanse-token (slik at vi ikke slår av pf for andre ved stop)
-  token=$(pfctl -E 2>&1 | awk '/Token/{print $NF}' || true)
+  TOKEN=$(pfctl -E 2>&1 | awk '/Token/{print $NF}' || true)
 
   { print_kv
-    printf 'OLD_FWD=%s\nOLD_REDIRECT=%s\nTOKEN=%s\nSTARTED=%s\n' "$old_fwd" "$old_redirect" "$token" "$(date +%s)"
+    printf 'OLD_FWD=%s\nOLD_REDIRECT=%s\nTOKEN=%s\nSTARTED=%s\n' "$OLD_FWD" "$OLD_REDIRECT" "$TOKEN" "$(date +%s)"
     printf 'BOOTPD_PID=%s\nOLD_IF_METHOD=%s\nOLD_IF_ADDR=%s\nOLD_IF_MASK=%s\n' \
       "$BOOTPD_PID" "$OLD_IF_METHOD" "$OLD_IF_ADDR" "$OLD_IF_MASK"
   } > "$STATE"
   chmod 644 "$STATE"
+  START_DONE=1
+  trap - EXIT
 
   case "$MODE" in
     resource) print_resource_help ;;
@@ -478,7 +531,7 @@ print_gateway_help() {
     dns="${VPN_DNS:-<VPN-ens DNS, se 'scutil --dns'>}"
   else
     title="ren gateway, uten VPN"
-    dns="${ROUTER:-samme som før} (eller f.eks. 1.1.1.1)"
+    if is_ipv4 "${ROUTER:-}"; then dns="$ROUTER (eller f.eks. 1.1.1.1)"; else dns="1.1.1.1"; fi
   fi
 
   cat <<EOF
@@ -561,6 +614,9 @@ status() {
     pfctl -a "$ANCHOR" -s nat 2>/dev/null || true
   fi
 }
+
+# For tester: last bare funksjonene (VPN_GATEWAY_SOURCE_ONLY=1 source vpn-gateway.sh)
+if [[ ${VPN_GATEWAY_SOURCE_ONLY:-0} == 1 ]]; then return 0 2>/dev/null || exit 0; fi
 
 case "${1:-}" in
   start)  shift; start "$@" ;;
