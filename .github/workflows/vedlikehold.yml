@@ -1,0 +1,45 @@
+name: Vedlikehold
+
+# Kjøres manuelt fra Actions-fanen: «Vedlikehold» → «Run workflow».
+# Sletter grener (aldri main) og gamle byggfiler, slik at bare siste bygg ligger igjen.
+on:
+  workflow_dispatch:
+    inputs:
+      branches:
+        description: "Grener som skal slettes, skilt med mellomrom (tomt = ingen)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Slett grener
+        if: inputs.branches != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCHES: ${{ inputs.branches }}
+        run: |
+          for b in $BRANCHES; do
+            if [ "$b" = "main" ]; then echo "Hopper over main"; continue; fi
+            if gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$b" >/dev/null; then
+              echo "Slettet grenen $b"
+            else
+              echo "Fant ikke grenen $b"
+            fi
+          done
+
+      - name: Slett gamle byggfiler (beholder nyeste)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+                  --jq '.artifacts | sort_by(.created_at) | reverse | .[1:] | .[].id')
+          for id in $ids; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" && echo "Slettet byggfil $id"
+          done
+          echo "Ferdig."

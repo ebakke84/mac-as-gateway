@@ -244,7 +244,9 @@ På en Mac med Xcode eller Command Line Tools (`xcode-select --install`):
 ./build.sh            # gir build/Mac as Gateway.app og build/MacAsGateway.dmg
 ```
 
-GitHub Actions bygger automatisk ved hver push til `main` og oppdaterer releasen «latest» med den nye DMG-en. En tag som `v0.2.0` lager i tillegg en egen versjons-release.
+GitHub Actions bygger automatisk ved hver push til `main` og oppdaterer releasen «latest» med den nye DMG-en. Endringer bare i README utløser ikke et nytt bygg. En tag som `v0.2.0` lager i tillegg en egen versjons-release.
+
+Vedlikeholdsjobben **Vedlikehold** (Actions → Vedlikehold → Run workflow) sletter grener du oppgir (aldri `main`) og gamle byggfiler. Den nyeste byggfilen beholdes.
 
 ```
 App/Sources/            SwiftUI-appen
