@@ -11,21 +11,31 @@ permissions:
   contents: write
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: shellcheck
+        run: shellcheck --severity=warning scripts/vpn-gateway.sh scripts/ci-test.sh build.sh
+
   test:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
+
+      - name: Swift-modelltester
+        run: |
+          xcrun --sdk macosx swiftc -o /tmp/modeltests App/Sources/Models.swift Tests/main.swift
+          /tmp/modeltests
+
       - name: Test gateway + DHCP på en ekte Mac
         run: ./scripts/ci-test.sh
 
   build:
-    needs: test
+    needs: [lint, test]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
-
-      - name: Sjekk scriptet
-        run: bash -n scripts/vpn-gateway.sh
 
       - name: Bygg appen
         run: |
@@ -42,17 +52,23 @@ jobs:
           name: MacAsGateway
           path: build/MacAsGateway.dmg
 
+      # Oppdaterer releasen «latest» på stedet (flytter taggen og bytter ut DMG-en),
+      # så nedlastingslenken aldri er borte mens den gamle slettes.
       - name: Oppdater «latest»-release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete latest --cleanup-tag --yes 2>/dev/null || true
-          gh release create latest build/MacAsGateway.dmg \
-            --target "$GITHUB_SHA" \
-            --latest \
-            --title "Mac as Gateway (siste bygg, 0.1.$GITHUB_RUN_NUMBER)" \
-            --notes "Siste bygg fra main ($(git rev-parse --short HEAD)). Last ned **MacAsGateway.dmg**, åpne den og dra appen til Programmer. Se README for første oppstart."
+          TITLE="Mac as Gateway (siste bygg, 0.1.$GITHUB_RUN_NUMBER)"
+          NOTES="Siste bygg fra main ($(git rev-parse --short HEAD)). Last ned **MacAsGateway.dmg** – se README for installering og oppdatering."
+          if gh release view latest >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release upload latest build/MacAsGateway.dmg --clobber
+            gh release edit latest --title "$TITLE" --notes "$NOTES" --latest
+          else
+            gh release create latest build/MacAsGateway.dmg --target "$GITHUB_SHA" --latest \
+              --title "$TITLE" --notes "$NOTES"
+          fi
 
       - name: Lag versjons-release
         if: github.ref_type == 'tag'
@@ -61,4 +77,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" build/MacAsGateway.dmg \
             --title "Mac as Gateway $GITHUB_REF_NAME" \
-            --notes "Last ned **MacAsGateway.dmg**, åpne den og dra appen til Programmer. Se README for første oppstart."
+            --notes "Last ned **MacAsGateway.dmg** – se README for installering og oppdatering."

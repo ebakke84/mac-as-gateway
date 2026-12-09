@@ -29,6 +29,8 @@ final class GatewayController: ObservableObject {
     /// Kortet Macen selv bruker for å nå internett (første default-rute som ikke er en tunnel).
     @Published private(set) var uplinkDevice = ""
     @Published private(set) var leases: [DhcpLease] = []
+    /// «active»/«inactive»: om det sitter kabel i DHCP-porten
+    @Published private(set) var lanMedia = ""
     @Published private(set) var busy = false
     @Published private(set) var vpnWarning: String?
     @Published private(set) var log = ""
@@ -60,6 +62,8 @@ final class GatewayController: ObservableObject {
         monitorTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.monitor() }
         }
+        // Vis status, enheter og kabel med en gang, ikke først etter 5 sekunder
+        Task { await monitor() }
     }
 
     // MARK: - Avledede verdier
@@ -89,10 +93,14 @@ final class GatewayController: ObservableObject {
         }
         let dns = dhcpDNS.trimmed
         if !dns.isEmpty {
-            for d in dns.split(separator: ",") {
-                let s = d.trimmingCharacters(in: .whitespaces)
-                if !Instructions.isValidTarget(s) || s.contains("/") { return "Ugyldig DNS-adresse: \(s)" }
+            let entries = dns.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            if entries.isEmpty { return "Skriv minst én DNS-adresse, eller la feltet stå tomt for automatisk." }
+            for s in entries where !Instructions.isValidTarget(s) || s.contains("/") {
+                return "Ugyldig DNS-adresse: \(s)"
             }
+        }
+        if opt43Kind == .unifi, unifiController.trimmed == dhcpAddress.trimmed {
+            return "UniFi-kontrolleren kan ikke ha samme adresse som Macen på kabelporten."
         }
         switch opt43Kind {
         case .none: break
@@ -137,9 +145,26 @@ final class GatewayController: ObservableObject {
     }
 
     /// Kabelporter som kan brukes til DHCP (alt unntatt Wi-Fi og Macens egen internettforbindelse).
+    /// Ekte Ethernet-porter (innebygd, USB, Thunderbolt-adapter) først, Thunderbolt Bridge sist.
+    /// Wi-Fi, Bluetooth PAN, iPhone/iPad USB og medlemmene av Thunderbolt Bridge
+    /// («Thunderbolt 1», «Thunderbolt 2» …) er ikke kabelporter og tas ikke med.
     var dhcpPortChoices: [NetInterface] {
         let uplink = uplinkDevice.isEmpty ? (preview?.uplinkIf ?? "") : uplinkDevice
-        return hardwarePorts.filter { !$0.name.localizedCaseInsensitiveContains("Wi-Fi") && $0.device != uplink }
+        let excluded = ["Wi-Fi", "Bluetooth", "iPhone", "iPad"]
+        return hardwarePorts
+            .filter { port in
+                port.device != uplink
+                    && !excluded.contains { port.name.localizedCaseInsensitiveContains($0) }
+                    && port.name.range(of: #"^Thunderbolt \d+$"#, options: .regularExpression) == nil
+            }
+            .sorted { rank($0) < rank($1) }
+    }
+
+    private func rank(_ port: NetInterface) -> Int {
+        let n = port.name.lowercased()
+        if n.contains("ethernet") || n.contains("lan") { return 0 }
+        if n.contains("thunderbolt bridge") { return 2 }
+        return 1
     }
 
     /// «Wi-Fi (en0)» hvis kortet er kjent, ellers bare «en0».
@@ -283,9 +308,10 @@ final class GatewayController: ObservableObject {
             lanInterface = ""
         }
         // Velg en kabelport automatisk første gang (Ethernet/USB/Thunderbolt-adapter)
-        if dhcpInterface.isEmpty || !all.contains(where: { $0.device == dhcpInterface }) {
-            dhcpInterface = dhcpPortChoices.first(where: { $0.ip.isEmpty })?.device
-                ?? dhcpPortChoices.first?.device ?? ""
+        // Velg på nytt hvis den lagrede porten ikke lenger er et gyldig valg
+        // (f.eks. fordi Macen nå får internett via den)
+        if dhcpInterface.isEmpty || !dhcpPortChoices.contains(where: { $0.device == dhcpInterface }) {
+            dhcpInterface = dhcpPortChoices.first?.device ?? ""
         }
     }
 
@@ -319,7 +345,8 @@ final class GatewayController: ObservableObject {
         }
         if !wasActive { updateCaffeinate() }
 
-        leases = a.dhcp ? DhcpLease.load(prefix: DhcpHelpers.prefix(of: a.dhcpIp)) : []
+        leases = a.dhcp ? DhcpLease.load(prefix: DhcpHelpers.prefix(of: a.dhcpIp), since: a.started) : []
+        lanMedia = a.dhcp ? await Self.mediaStatus(a.lanIf) : ""
 
         var message = await checkHealth(a)
         if message == nil, a.dhcp, !a.bootpdPid.isEmpty {
@@ -352,6 +379,10 @@ final class GatewayController: ObservableObject {
             for tunnel in a.vpnIfs {
                 let r = await Shell.run("/sbin/ifconfig", [tunnel])
                 if r.status != 0 || !r.out.contains("inet ") {
+                    if a.killSwitch {
+                        return "VPN-tunnelen \(tunnel) er borte. Kill switch blokkerer trafikken fra klientene, så ingenting lekker ut på vanlig internett. "
+                            + "Koble til VPN-en igjen, og stopp og start gatewayen (tunnelen kan ha fått nytt navn)."
+                    }
                     return "VPN-tunnelen \(tunnel) er borte. VPN-en har falt ut eller koblet til på nytt, "
                         + "og trafikken fra den andre enheten går nå ut på vanlig internett. Stopp gatewayen, eller koble til VPN-en og start på nytt."
                 }
@@ -359,6 +390,10 @@ final class GatewayController: ObservableObject {
             if a.fullTunnel {
                 let iface = Shell.routeInterface(await Shell.run("/sbin/route", ["-n", "get", "1.1.1.1"]).out)
                 if !Self.isTunnel(iface) {
+                    if a.killSwitch {
+                        return "VPN-en sender ikke lenger internett-trafikken gjennom tunnelen. Kill switch blokkerer trafikken fra klientene til VPN-en er tilbake. "
+                            + "Koble til VPN-en igjen, og stopp og start gatewayen."
+                    }
                     return "VPN-en sender ikke lenger internett-trafikken gjennom tunnelen (går nå via \(iface.isEmpty ? "ingen rute" : iface)). "
                         + "Trafikken fra den andre enheten går ut på vanlig internett. Stopp gatewayen, eller koble til VPN-en og start på nytt."
                 }
@@ -373,6 +408,19 @@ final class GatewayController: ObservableObject {
             }
             return nil
         }
+    }
+
+    /// «active»/«inactive» fra ifconfig, eller tom streng hvis ukjent.
+    static func mediaStatus(_ iface: String) async -> String {
+        guard !iface.isEmpty else { return "" }
+        let r = await Shell.run("/sbin/ifconfig", [iface])
+        for line in r.out.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("status:") {
+                return t.dropFirst("status:".count).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return ""
     }
 
     static func isTunnel(_ iface: String) -> Bool {

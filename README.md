@@ -92,9 +92,10 @@ defaults delete io.github.ebakke84.mac-as-gateway 2>/dev/null
 
 Mens gatewayen kjører:
 
-- **Hold Macen våken** (på som standard) hindrer at Macen går i dvale av seg selv. Lukker du lokket, går den likevel i dvale.
-- Appen sjekker VPN-en hvert 5. sekund. Faller VPN-en ut eller kobler til på nytt, får du et rødt varsel med en **Stopp nå**-knapp.
-- Gatewayen fortsetter å kjøre selv om du lukker appen. Åpne appen igjen for å se status eller stoppe den.
+- **Menylinje-ikon:** et nettverksikon i menylinjen viser at gatewayen kjører. Det blir til et varseltrekant ved problemer. Derfra kan du åpne vinduet eller stoppe gatewayen.
+- **Lukker du vinduet**, fortsetter appen i menylinjen, med overvåking og «Hold Macen våken». Avslutter du appen helt (⌘Q eller «Avslutt» i menylinjen), fortsetter gatewayen å kjøre, men uten overvåking, og Macen kan sovne. Åpne appen igjen for å se status eller stoppe den.
+- **Hold Macen våken** (på som standard, kan slås av og på mens gatewayen kjører) hindrer at Macen går i dvale av seg selv. Det virker bare så lenge appen kjører. Lukker du lokket, går Macen likevel i dvale.
+- Appen sjekker VPN-en og DHCP-serveren hvert 5. sekund. Faller noe ut, får du et rødt varsel med en **Stopp nå**-knapp.
 
 ## Bruke scriptet i Terminal
 
@@ -183,7 +184,8 @@ Viktig om «Alt via VPN»:
 
 - **Slå av IPv6 på enheten.** Gatewayen håndterer bare IPv4, og med IPv6 på kan trafikk gå rett via ruteren og utenom VPN-en. På Windows: Kontrollpanel → Nettverkstilkoblinger → adapteren → Egenskaper → fjern haken for «Internet Protocol Version 6 (TCP/IPv6)».
 
-- **Ingen kill switch.** Faller VPN-en ut, går trafikken fra enheten ut på vanlig internett via Macen. Appen varsler, men stopper ikke av seg selv. Er lekkasje kritisk, bruk VPN-klienten direkte på enheten.
+- **Kill switch ved full-tunnel-VPN.** Sender VPN-en all trafikk gjennom tunnelen, slår gatewayen på kill switch automatisk. Klientene kommer da bare ut gjennom VPN-en, og til nettet Macen selv står på (f.eks. en skriver hjemme). Faller VPN-en ut, blokkeres trafikken deres i stedet for å lekke ut på vanlig internett. Koble til VPN-en igjen, og stopp og start gatewayen.
+- **Split-tunnel-VPN har ingen kill switch**, siden trafikk VPN-en ikke ruter skal gå ut på vanlig internett. Faller VPN-en ut, går all trafikk ut der. Appen varsler.
 - **Lavere hastighet.** All trafikk går via Macen. Kablet nettverk på Macen hjelper.
 - **Nettilgangen avhenger av Macen.** Går Macen i dvale eller stoppes gatewayen, mister enheten nettet til du setter gatewayen tilbake.
 
@@ -201,7 +203,9 @@ UniFi-AP ──kabel──▶ Mac (en5, 192.168.50.1, DHCP) ──NAT──▶ W
 - **Option 43:**
   - **UniFi-kontroller:** skriv kontrollerens IP, så lager appen riktig verdi: `01 04` + IP-adressen i hex. Eksempel: 192.168.15.10 blir `0104c0a80f0a`.
   - **Egen hex:** for annet utstyr. Kolon og mellomrom er lov.
-- Mens gatewayen kjører, viser appen enhetene som har fått adresse.
+- Før start viser appen om det sitter kabel i porten, og hvilken vei UniFi-kontrolleren nås (f.eks. «nås via utun4»).
+- Mens gatewayen kjører, viser appen kabelstatus og enhetene som har fått adresse i denne økten.
+- Kabelnettet kan ikke kollidere med nett Macen allerede når, verken lokalnettet (også om det er større enn /24) eller nett VPN-en ruter.
 - Ved stopp fjernes adressen fra kabelporten, og porten settes tilbake slik den var.
 
 Viktig:
@@ -225,6 +229,7 @@ Dette testes automatisk på en ekte Mac i GitHub Actions ved hver endring. Teste
 
 ## Endringer
 
+- **9. desember 2026:** Kill switch ved full-tunnel-VPN. Menylinje-ikon, og appen fortsetter i menylinjen når vinduet lukkes mens gatewayen kjører. Kabelstatus og UniFi-rute i appen. «Hold Macen våken» kan endres mens gatewayen kjører. Strengere kontroll av kabelnettet mot nett Macen allerede når. Avviser tom DNS-liste, og avviser `--unifi` sammen med `--opt43`. DHCP-porten velger nå bare ekte kabelporter, og lagret port velges på nytt hvis den har blitt Macens internettport. Leases fra tidligere økter vises ikke. Releasen byttes ut uten nedetid. Ny CI-sjekk med shellcheck og Swift-modelltester.
 - **0.1.13:** Gjennomgang og opprydding. Feiler start underveis, rulles alt tilbake. En gjenglemt DHCP-server etter krasj stoppes automatisk. VPN-ens DNS hentes fra tunnelen. Ressurs-IP valideres også i Terminal. Scriptet bruker bare systemverktøy. Appen foreslår aldri Macens internettport som DHCP-port. Flere tester på ekte Mac.
 - **0.1.12:** Forbedret byggescript (`ditto`, signering uten `--deep`, nye forsøk for `hdiutil`).
 - **0.1.11:** DHCP-server på kabelporten med option 43 (UniFi-kontroller eller egen hex), og visning av tilkoblede enheter.
@@ -248,5 +253,6 @@ App/AppIcon.png         Ikon (1024×1024)
 scripts/vpn-gateway.sh  Scriptet som gjør jobben
 scripts/ci-test.sh      Ende-til-ende-test (kjøres på en Mac i GitHub Actions)
 scripts/dhcp-probe.py   DHCP-testklient som ber om option 43 som et UniFi-AP
+Tests/main.swift        Tester for validering, hex-koding, rutekommandoer og leases
 build.sh                Bygger .app og .dmg
 ```

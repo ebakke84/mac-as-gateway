@@ -31,7 +31,7 @@ struct ContentView: View {
 
                 logSection
 
-                Text("Gatewayen fortsetter å kjøre selv om appen lukkes. Åpne appen igjen for å se status eller stoppe den.")
+                Text("Lukker du vinduet mens gatewayen kjører, fortsetter appen i menylinjen, med overvåking og «Hold Macen våken». Avslutter du appen helt, fortsetter gatewayen å kjøre, men uten overvåking, og Macen kan sovne.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -49,7 +49,7 @@ struct ContentView: View {
                 .foregroundStyle(Color.accentColor)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Mac as Gateway").font(.title2.weight(.semibold))
-                Text("Del VPN-tilgangen på Macen med en annen enhet på lokalnettet")
+                Text("Del nettet eller VPN-en på Macen med andre enheter")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -254,6 +254,33 @@ struct ContentView: View {
                      : "Macen har adressen \(p.lanIp) på \(p.lanIf). Den andre enheten skal bruke denne adressen.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if p.killSwitch {
+                    Label {
+                        Text("Kill switch: faller VPN-en ut, blokkeres trafikken fra klientene i stedet for å gå ut på vanlig internett.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "lock.shield").foregroundStyle(.green)
+                    }
+                }
+                if p.dhcp && p.lanMedia == "inactive" {
+                    Label {
+                        Text("Det sitter ingen kabel i \(c.describeInterface(p.lanIf)) ennå. Du kan starte likevel og koble til etterpå.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "cable.connector.slash").foregroundStyle(.secondary)
+                    }
+                }
+                if !p.unifi.isEmpty {
+                    Label {
+                        Text(p.unifiVia.isEmpty
+                             ? "UniFi-kontrolleren \(p.unifi): fant ingen rute dit fra Macen."
+                             : "UniFi-kontrolleren \(p.unifi) nås via \(c.describeInterface(p.unifiVia)).")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: p.unifiVia.isEmpty ? "exclamationmark.triangle.fill" : "antenna.radiowaves.left.and.right")
+                            .foregroundStyle(p.unifiVia.isEmpty ? Color.orange : Color.secondary)
+                    }
+                }
                 if !p.warning.isEmpty {
                     Label {
                         Text(p.warning).fixedSize(horizontal: false, vertical: true)
@@ -307,6 +334,11 @@ struct ContentView: View {
                     if let started = a.started {
                         InfoRow("Startet", DateFormatter.localizedString(from: started, dateStyle: .none, timeStyle: .short))
                     }
+                    if a.killSwitch {
+                        InfoRow("Kill switch", "på – ingen lekkasje hvis VPN-en faller ut")
+                    }
+                    Toggle("Hold Macen våken", isOn: $c.keepAwake)
+                        .padding(.top, 4)
                 }
                 .padding(8)
             } label: {
@@ -339,6 +371,8 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Koble enhetene til \(c.describeInterface(a.lanIf)). De får dette automatisk:")
                     .fixedSize(horizontal: false, vertical: true)
+                InfoRow("Kabel", c.lanMedia == "active" ? "tilkoblet"
+                        : c.lanMedia == "inactive" ? "ingen kabel i porten" : "ukjent")
                 InfoRow("Adresser", "\(a.dhcpStart) – \(a.dhcpEnd)")
                 InfoRow("Nettmaske", "255.255.255.0")
                 InfoRow("Gateway", a.dhcpIp, copyable: true)
@@ -346,7 +380,7 @@ struct ContentView: View {
                 if !a.opt43.isEmpty {
                     InfoRow("Option 43", a.opt43, copyable: true)
                     if !a.unifi.isEmpty {
-                        InfoRow("", "→ UniFi-kontroller \(a.unifi)")
+                        InfoRow("", "→ UniFi-kontroller \(a.unifi)" + (a.unifiVia.isEmpty ? "" : ", nås via \(a.unifiVia)"))
                     }
                 }
 
@@ -376,7 +410,9 @@ struct ContentView: View {
 
                 if a.mode == .vpn {
                     Label {
-                        Text("Hvis VPN-en faller ut, går trafikken fra enhetene ut på vanlig internett. Appen varsler hvis det skjer.")
+                        Text(a.killSwitch
+                             ? "Kill switch: faller VPN-en ut, blokkeres trafikken fra enhetene. Appen varsler hvis det skjer."
+                             : "VPN-en er split-tunnel: trafikk VPN-en ikke ruter går ut på vanlig internett, og faller VPN-en ut, går alt ut der. Appen varsler hvis det skjer.")
                             .fixedSize(horizontal: false, vertical: true)
                     } icon: {
                         Image(systemName: "info.circle").foregroundStyle(.secondary)
@@ -400,7 +436,9 @@ struct ContentView: View {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     }
                     Label {
-                        Text("Hvis VPN-en faller ut, går trafikken fra enheten ut på vanlig internett. Appen varsler hvis det skjer.")
+                        Text(a.killSwitch
+                             ? "Kill switch: faller VPN-en ut, blokkeres trafikken fra enheten. Appen varsler hvis det skjer."
+                             : "VPN-en er split-tunnel: trafikk VPN-en ikke ruter går ut på vanlig internett, og faller VPN-en ut, går alt ut der. Appen varsler hvis det skjer.")
                             .fixedSize(horizontal: false, vertical: true)
                     } icon: {
                         Image(systemName: "info.circle").foregroundStyle(.secondary)

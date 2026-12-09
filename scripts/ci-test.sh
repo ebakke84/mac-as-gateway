@@ -42,13 +42,24 @@ sudo env VPN_GATEWAY_SOURCE_ONLY=1 bash -c '
   set -euo pipefail
   source scripts/vpn-gateway.sh
   A=com.apple/251.VpnGatewayTest
+  VPN_IFS=utun98,utun99; LAN_IF=feth0; UPLINK_IF=en0
   for MODE in resource vpn; do
-    VPN_IFS=utun98,utun99; LAN_IF=feth0; UPLINK_IF=en0
+    FULL_TUNNEL=0
     echo "--- $MODE"
     pf_rules | tee /dev/stderr | pfctl -q -a "$A" -f -
     pfctl -a "$A" -s nat 2>/dev/null | grep -q "nat on utun99"
   done
-  pfctl -a "$A" -s nat 2>/dev/null | grep -q "nat on en0"
+  pfctl -a "$A" -s nat 2>/dev/null | grep -q "nat on en0 .* to any -> "
+
+  echo "--- vpn, full-tunnel (kill switch)"
+  MODE=vpn FULL_TUNNEL=1
+  kill_switch_active
+  pf_rules | tee /dev/stderr | pfctl -q -a "$A" -f -
+  pfctl -a "$A" -s rules 2>/dev/null | tee /dev/stderr | grep -q "block drop out quick on en0"
+  # Ingen generell NAT ut på opplinken – bare til nettet Macen står på
+  if pfctl -a "$A" -s nat 2>/dev/null | grep "nat on en0" | grep -q "to any -> "; then
+    echo "Kill switch: fant generell NAT ut på en0"; exit 1
+  fi
   pfctl -q -a "$A" -F all
 '
 
@@ -104,6 +115,12 @@ echo "Option 43 = $EXPECTED_43 ✓"
 
 step "bootpd-logg"
 sudo tail -n 30 /var/log/vpn-gateway-bootpd.log || true
+
+step "Slipp klientadressen"
+# Ellers har Macen fortsatt en adresse i kabelnettet på feth1, og kollisjonssjekken
+# ville (riktig nok) stoppe neste start.
+sudo ipconfig set "$CLIENT_IF" NONE
+sleep 1
 
 step "stop og opprydding"
 sudo "$S" stop

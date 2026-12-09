@@ -9,6 +9,12 @@ struct CommandResult: Sendable {
     var cancelled: Bool { err.contains("(-128)") }
 }
 
+/// Holder data som leses på en annen tråd. Semaforen i `Shell.run` sørger for at
+/// den bare leses etter at skrivingen er ferdig.
+private final class DataBox: @unchecked Sendable {
+    var data = Data()
+}
+
 enum Shell {
     /// Kjører et program i bakgrunnen og returnerer utdata.
     static func run(_ path: String, _ args: [String]) async -> CommandResult {
@@ -27,13 +33,22 @@ enum Shell {
                     cont.resume(returning: CommandResult(status: -1, out: "", err: error.localizedDescription))
                     return
                 }
+                // Les stderr samtidig, så en kommando som skriver mye til stderr
+                // ikke kan blokkere mens vi venter på stdout.
+                let errBox = DataBox()
+                let errDone = DispatchSemaphore(value: 0)
+                let errHandle = errPipe.fileHandleForReading
+                DispatchQueue.global(qos: .userInitiated).async {
+                    errBox.data = errHandle.readDataToEndOfFile()
+                    errDone.signal()
+                }
                 let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                errDone.wait()
                 process.waitUntilExit()
                 cont.resume(returning: CommandResult(
                     status: process.terminationStatus,
                     out: String(decoding: outData, as: UTF8.self),
-                    err: String(decoding: errData, as: UTF8.self)
+                    err: String(decoding: errBox.data, as: UTF8.self)
                 ))
             }
         }

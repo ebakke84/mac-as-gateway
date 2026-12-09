@@ -124,7 +124,7 @@ detect() {
   parse_args "$@"
   WARN=""
   VPN_IF=""; VPN_IFS=""; VPN_DNS=""; MTU=""; MSS=""
-  DHCP_NET=""; DHCP_START=""; DHCP_END=""
+  DHCP_NET=""; DHCP_START=""; DHCP_END=""; UNIFI_VIA=""; LAN_MEDIA=""
   [[ -n $TARGET ]] || die "Oppgi ressurs-IP/subnett, 'full' eller 'plain'."
 
   case "$TARGET" in
@@ -218,12 +218,28 @@ detect_dhcp() {
   if (( last >= 100 && last <= 200 )); then DHCP_START="$base.10"; DHCP_END="$base.99"
   else DHCP_START="$base.100"; DHCP_END="$base.200"; fi
 
-  # Kabelnettet må ikke kollidere med nettet Macen allerede er på
+  # Kabelnettet må ikke kollidere med nett Macen allerede når: lokalnettet (også om
+  # det er større enn /24) eller nett VPN-en ruter. Bred VPN-ruting (0/1, 128/1)
+  # teller ikke – den dekker «alt» og overstyres med vilje av det lokale /24-nettet.
+  local rget r_dest r_mask r_if
+  rget=$(route -n get "$DHCP_IP" 2>/dev/null || true)
+  r_dest=$(awk '/destination:/{print $2}' <<<"$rget")
+  r_mask=$(awk '/mask:/{print $2}' <<<"$rget")
+  r_if=$(awk '/interface:/{print $2}' <<<"$rget")
+  if [[ -n $r_dest && $r_dest != default && $r_if != "$LAN_IF" && $r_if != lo0 \
+        && ${r_mask%%.*} == 255 ]]; then
+    local suggest=192.168.50.1
+    [[ $base != 192.168.50 ]] || suggest=172.16.50.1
+    die "$base.0/24 kolliderer med et nett Macen allerede når via $r_if ($r_dest/$r_mask). Velg et annet nett, f.eks. $suggest."
+  fi
   if [[ -n $UPLINK_IF ]]; then
     up_ip=$(ipconfig getifaddr "$UPLINK_IF" 2>/dev/null || true)
     [[ -z $up_ip || ${up_ip%.*} != "$base" ]] \
       || die "$base.0/24 er det samme nettet som Macen bruker på $UPLINK_IF. Velg et annet, f.eks. 192.168.50.1."
   fi
+
+  # Sitter det kabel i porten? (bare til informasjon)
+  LAN_MEDIA=$(ifconfig "$LAN_IF" 2>/dev/null | awk '/status:/{print $2; exit}' || true)
 
   # Ikke start oppå Internettdeling eller en annen DHCP-server. En gjenglemt
   # DHCP-server fra oss selv (f.eks. etter krasj) stoppes i stedet av "start".
@@ -243,12 +259,17 @@ detect_dhcp() {
     elif [[ $MODE == plain && -n $ROUTER ]] && is_ipv4 "$ROUTER"; then DHCP_DNS="$ROUTER"
     else DHCP_DNS="1.1.1.1"; fi
   fi
-  local d
-  for d in ${DHCP_DNS//,/ }; do is_ipv4 "$d" || die "Ugyldig DNS-adresse: $d"; done
+  local d n=0
+  for d in ${DHCP_DNS//,/ }; do is_ipv4 "$d" || die "Ugyldig DNS-adresse: $d"; n=$((n + 1)); done
+  (( n > 0 )) || die "Oppgi minst én DNS-adresse (eller la feltet stå tomt for automatisk)."
+  DHCP_DNS=$(tr -s ',' <<<"$DHCP_DNS" | sed 's/^,//; s/,$//')
 
+  [[ -z $UNIFI || -z $OPT43 ]] || die "Bruk enten --unifi eller --opt43, ikke begge."
   if [[ -n $UNIFI ]]; then
     is_ipv4 "$UNIFI" || die "Ugyldig adresse for UniFi-kontrolleren: $UNIFI"
     OPT43="0104$(ip_to_hex "$UNIFI")"
+    # Hvilken vei når klientene kontrolleren? (bare til informasjon)
+    UNIFI_VIA=$(route_iface "$UNIFI")
   fi
   if [[ -n $OPT43 ]]; then
     OPT43=$(echo "$OPT43" | tr -d ' :.-' | tr 'A-F' 'a-f')
@@ -264,11 +285,18 @@ print_kv() {
     "$LAN_IF" "$LAN_IP" "$LAN_MASK" "$MTU" "$MSS" "$VPN_DNS"
   printf 'DHCP=%s\nDHCP_IP=%s\nDHCP_START=%s\nDHCP_END=%s\nDHCP_DNS=%s\nOPT43=%s\nUNIFI=%s\n' \
     "$([[ -n $DHCP_IP ]] && echo 1 || echo 0)" "$DHCP_IP" "$DHCP_START" "$DHCP_END" "$DHCP_DNS" "$OPT43" "$UNIFI"
+  printf 'UNIFI_VIA=%s\nLAN_MEDIA=%s\nKILL_SWITCH=%s\n' \
+    "$UNIFI_VIA" "$LAN_MEDIA" "$(kill_switch_active && echo 1 || echo 0)"
 }
 
 # Lager pf-reglene for valgt modus
+#
+# Kill switch: med «Alt via VPN» og en full-tunnel-VPN skal ingenting fra klientene
+# gå ut på vanlig internett. Det blir bare NAT ut på opplinken til nettet Macen selv
+# står på (som VPN-klienters «local LAN access»), og en block-regel stopper resten.
+# Faller VPN-en ut, blokkeres trafikken i stedet for å lekke.
 pf_rules() {
-  local scrubs="" nats="" t
+  local scrubs="" nats="" filters="" t
   if [[ $MODE == resource || $MODE == vpn ]]; then
     for t in ${VPN_IFS//,/ }; do
       scrubs+="scrub on $t all max-mss $(( $(iface_mtu "$t") - 40 ))"$'\n'
@@ -279,10 +307,19 @@ pf_rules() {
     # Ikke oversett trafikk innad på lokalnettet eller Macens egen trafikk
     nats+="no nat on $UPLINK_IF from ($LAN_IF:network) to ($LAN_IF:network)"$'\n'
     nats+="no nat on $UPLINK_IF from ($UPLINK_IF) to any"$'\n'
-    nats+="nat on $UPLINK_IF from ($LAN_IF:network) to any -> ($UPLINK_IF)"$'\n'
+    if [[ $MODE == vpn && ${FULL_TUNNEL:-0} == 1 ]]; then
+      nats+="nat on $UPLINK_IF from ($LAN_IF:network) to ($UPLINK_IF:network) -> ($UPLINK_IF)"$'\n'
+      filters+="pass out quick on $UPLINK_IF from ($UPLINK_IF) to any no state"$'\n'
+      filters+="block drop out quick on $UPLINK_IF from ($LAN_IF:network) to ! ($LAN_IF:network)"$'\n'
+    else
+      nats+="nat on $UPLINK_IF from ($LAN_IF:network) to any -> ($UPLINK_IF)"$'\n'
+    fi
   fi
-  printf '%s%s' "$scrubs" "$nats"
+  printf '%s%s%s' "$scrubs" "$nats" "$filters"
 }
+
+# KILL_SWITCH=1 når pf_rules blokkerer klienttrafikk ut på vanlig internett
+kill_switch_active() { [[ $MODE == vpn && ${FULL_TUNNEL:-0} == 1 && -n $UPLINK_IF ]]; }
 
 # ---------- DHCP ----------
 
@@ -391,9 +428,15 @@ stale_bootpd_pids() {
 }
 
 stop_bootpd() {
-  local pid=$1
+  local pid=$1 i
   if [[ -n $pid ]] && [[ $(ps -p "$pid" -o comm= 2>/dev/null || true) == *bootpd ]]; then
     kill "$pid" 2>/dev/null || true
+    # Vent til den faktisk er borte, så port 67 er ledig ved en rask ny start
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.3
+    done
+    kill -9 "$pid" 2>/dev/null || true
   fi
   rm -f "$BOOTPD_PLIST"
 }
@@ -437,7 +480,7 @@ start() {
 
   # Gjenglemt DHCP-server fra en tidligere kjøring (f.eks. etter krasj)
   local pid
-  for pid in $(stale_bootpd_pids); do kill "$pid" 2>/dev/null || true; done
+  for pid in $(stale_bootpd_pids); do stop_bootpd "$pid"; done
 
   if [[ -n $DHCP_IP ]]; then
     configure_lan_if
@@ -487,6 +530,14 @@ route_info() {
     fi
   else
     echo "All trafikk går ut på vanlig internett via $UPLINK_IF."
+  fi
+}
+
+leak_note() {
+  if kill_switch_active; then
+    echo "Kill switch: faller VPN-en ut, blokkeres trafikken fra klientene i stedet for å gå ut på vanlig internett."
+  else
+    echo "OBS: VPN-en er split-tunnel, så trafikk VPN-en ikke ruter går ut på vanlig internett. Faller VPN-en ut, går all trafikk ut der."
   fi
 }
 
@@ -546,11 +597,9 @@ Sett opp den ANDRE enheten manuelt (statisk IP) med:
   DNS             : $dns
 EOF
   if [[ $MODE == vpn ]]; then
-    cat <<EOF
-  Slå av IPv6 på enheten, ellers kan IPv6-trafikk gå utenom VPN-en.
-
-OBS: Hvis VPN-en kobler fra, går trafikken fra enheten ut på vanlig internett.
-EOF
+    echo "  Slå av IPv6 på enheten, ellers kan IPv6-trafikk gå utenom VPN-en."
+    echo
+    leak_note
   fi
   echo "Stopp med: sudo $0 stop"
 }
@@ -565,9 +614,11 @@ DHCP på $LAN_IF:
   Macens adresse  : $DHCP_IP/24 (gateway for klientene)
   Adresser        : $DHCP_START – $DHCP_END
   DNS             : ${DHCP_DNS//,/, }
-  Option 43       : ${OPT43:-(ingen)}${UNIFI:+  (UniFi-kontroller $UNIFI)}
+  Option 43       : ${OPT43:-(ingen)}${UNIFI:+  (UniFi-kontroller $UNIFI, nås via ${UNIFI_VIA:-?})}
+  Kabel           : ${LAN_MEDIA:-ukjent}
 
 Koble enhetene til $LAN_IF; de får adresse automatisk.
+$([[ $MODE == vpn ]] && leak_note)
 Tildelte adresser: $LEASES
 Stopp med: sudo $0 stop
 EOF

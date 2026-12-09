@@ -73,7 +73,11 @@ struct GatewayInfo: Equatable {
     var dhcpDns: [String] = []
     var opt43 = ""
     var unifi = ""
+    var unifiVia = ""
+    var lanMedia = ""
     var bootpdPid = ""
+    /// Full-tunnel-VPN: klienttrafikk blokkeres i stedet for å gå ut på vanlig internett.
+    var killSwitch = false
 
     /// Den andre enheten bruker Macen som gateway (ikke bare en rute til én ressurs).
     var isAllTraffic: Bool { mode != .resource }
@@ -109,7 +113,10 @@ struct GatewayInfo: Equatable {
         dhcpDns = (kv["DHCP_DNS"] ?? "").split(separator: ",").map(String.init)
         opt43 = kv["OPT43"] ?? ""
         unifi = kv["UNIFI"] ?? ""
+        unifiVia = kv["UNIFI_VIA"] ?? ""
+        lanMedia = kv["LAN_MEDIA"] ?? ""
         bootpdPid = kv["BOOTPD_PID"] ?? ""
+        killSwitch = kv["KILL_SWITCH"] == "1"
     }
 }
 
@@ -135,10 +142,15 @@ struct DhcpLease: Identifiable, Hashable {
     let mac: String
     var id: String { mac + ip }
 
-    /// Leser /var/db/dhcpd_leases og gir gyldige leases i nettet `prefix` (f.eks. "192.168.50.").
-    static func load(prefix: String, path: String = "/var/db/dhcpd_leases") -> [DhcpLease] {
+    /// Leasetiden scriptet gir (lease_min/lease_max i bootpd-konfigurasjonen).
+    static let leaseSeconds: TimeInterval = 3600
+
+    /// Leser /var/db/dhcpd_leases og gir gyldige leases i nettet `prefix` (f.eks. "192.168.50.")
+    /// som er delt ut etter `since` (når gatewayen ble startet), så gamle økter ikke vises.
+    static func load(prefix: String, since: Date? = nil, path: String = "/var/db/dhcpd_leases") -> [DhcpLease] {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
         let now = Date().timeIntervalSince1970
+        let earliest = (since?.timeIntervalSince1970 ?? 0) - 5
         var result: [DhcpLease] = []
         for block in text.components(separatedBy: "}") {
             var kv: [String: String] = [:]
@@ -148,9 +160,9 @@ struct DhcpLease: Identifiable, Hashable {
                 kv[String(t[..<eq])] = String(t[t.index(after: eq)...])
             }
             guard let ip = kv["ip_address"], ip.hasPrefix(prefix) else { continue }
-            if let l = kv["lease"], let expiry = UInt64(l.replacingOccurrences(of: "0x", with: ""), radix: 16),
-               TimeInterval(expiry) < now {
-                continue
+            if let l = kv["lease"], let expiry = UInt64(l.replacingOccurrences(of: "0x", with: ""), radix: 16) {
+                let expires = TimeInterval(expiry)
+                if expires < now || expires - leaseSeconds < earliest { continue }
             }
             var mac = kv["hw_address"] ?? ""
             if let comma = mac.firstIndex(of: ",") { mac = String(mac[mac.index(after: comma)...]) }
